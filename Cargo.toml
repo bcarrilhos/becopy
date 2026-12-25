@@ -20,6 +20,9 @@ name = "becopy-gui"
 path = "src/gui/main.rs"
 
 [dependencies]
+md-5 = "0.11.0"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [profile.release]
@@ -31,8 +34,8 @@ strip = true
 libc = "0.2.192"
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Power", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Com", "Win32_System_Shutdown", "Win32_System_SystemServices"] }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Rpc", "Win32_System_Variant", "Win32_System_Wmi", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Power", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_Security", "Win32_Security_Authorization", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Com", "Win32_System_Shutdown", "Win32_System_SystemServices"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"

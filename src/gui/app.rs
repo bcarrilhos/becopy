@@ -6,6 +6,7 @@ use crate::main_window::{DiskNews, MainWindow, PAGE_COPY};
 use crate::theme;
 use crate::tray::{self, TRAY_MESSAGE};
 use crate::win::{self, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use becopy::Options;
 use becopy::operation::Request;
 use becopy::settings::{Packages, Settings, Startup};
 use becopy::text::number;
@@ -122,13 +123,29 @@ impl App {
         self.main.refresh();
     }
     pub fn copy(&self, sources: Vec<PathBuf>, dest: PathBuf, move_files: bool, cut: bool) {
+        self.copy_with(sources, dest, move_files, cut, |_| {});
+    }
+    /// Como [`App::copy`], com ajustes que valem só para esta cópia.
+    pub fn copy_with(
+        &self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        move_files: bool,
+        cut: bool,
+        adjust: impl FnOnce(&mut Options),
+    ) {
         let settings = self.settings();
-        let options = settings.options(sources, dest, move_files);
+        let mut options = settings.options(sources, dest, move_files);
+        adjust(&mut options);
         self.begin(Request::Copy { options, ask_packages: settings.packages == Packages::Ask }, cut);
     }
     /// Limpeza de pacotes. Sempre pergunta antes de excluir.
     pub fn clean(&self, roots: Vec<PathBuf>) {
         self.begin(MainWindow::clean_request(roots), false);
+    }
+    /// Checksums e exclusão segura.
+    pub fn start_tool(&self, request: Request) {
+        self.begin(request, false);
     }
     pub fn show_all(&self) {
         self.windows().iter().filter(|w| w.active()).for_each(|w| w.show(true));
@@ -193,7 +210,7 @@ pub fn confirm_cancel(owner: HWND, all: bool) -> bool {
     } else {
         "Cancelar a operação em andamento?"
     };
-    let text = format!("{what}\n\nO que já foi copiado fica no destino.");
+    let text = format!("{what}\n\nO que já foi concluído não é desfeito.");
     win::message_box(owner, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
 }
 pub fn start_timer() {
@@ -502,6 +519,9 @@ fn register(class: &str, proc: WNDPROC) {
 }
 
 pub fn main() -> ExitCode {
+    if becopy::platform::run_helper() {
+        return ExitCode::SUCCESS;
+    }
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "--quit") {
         return quit_other();

@@ -56,6 +56,26 @@ pub fn browse(owner: HWND, folders: bool, several: bool) -> Vec<PathBuf> {
     };
     win::in_modal(run).unwrap_or_default()
 }
+/// Escolhe um arquivo de checksum.
+pub fn browse_checksum(owner: HWND) -> Option<PathBuf> {
+    let run = || -> Result<PathBuf> {
+        // SAFETY: como em `browse`; o filtro vive durante a chamada.
+        unsafe {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+            d.SetFileTypes(&[
+                COMDLG_FILTERSPEC {
+                    pszName: w!("Arquivos de checksum"),
+                    pszSpec: w!("*.md5;*.sha1;*.sha256;*.sha512;*sums.txt"),
+                },
+                COMDLG_FILTERSPEC { pszName: w!("Todos os arquivos"), pszSpec: w!("*.*") },
+            ])?;
+            d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM)?;
+            d.Show(Some(ComHwnd(owner)))?;
+            path_of(&d.GetResult()?)
+        }
+    };
+    win::in_modal(run).ok()
+}
 /// Pergunta onde salvar o relatório.
 pub fn save_report(owner: HWND) -> Option<PathBuf> {
     let run = || -> Result<PathBuf> {

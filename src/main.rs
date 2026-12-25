@@ -3,8 +3,10 @@
 mod cli;
 
 use becopy::disks::{self, Catalog, Connected};
-use becopy::{Issue, Job, Kind, Plan, Snapshot, packages, platform};
-use cli::{Clean, Command, Copy, Disks};
+use becopy::{
+    Found, Group, Issue, Kind, Plan, Progress, Snapshot, after, checksum, erase, packages, platform,
+};
+use cli::{Checksum, Clean, Command, Copy, Disks, Erase};
 use std::io::{IsTerminal, Write, stderr, stdout};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -14,6 +16,9 @@ const FAILED: u8 = 1;
 const USAGE: u8 = 2;
 
 fn main() -> ExitCode {
+    if platform::run_helper() {
+        return ExitCode::SUCCESS;
+    }
     let command = match cli::parse(std::env::args_os().skip(1)) {
         Ok(c) => c,
         Err(msg) => {
@@ -34,6 +39,9 @@ fn main() -> ExitCode {
         Command::Copy(c) => copy(c),
         Command::Clean(c) => clean(&c),
         Command::Disks(d) => show_disks(&d),
+        Command::Checksum(c) => make_checksums(&c),
+        Command::Check(files) => check(&files),
+        Command::Erase(e) => erase_all(&e),
     };
     if ok { ExitCode::SUCCESS } else { ExitCode::from(FAILED) }
 }
@@ -61,7 +69,8 @@ fn copy(mut c: Copy) -> bool {
     }
     let moving = c.options.move_files;
     let verify = c.options.verify || moving;
-    let plan = match cancellable(|cancel| Plan::scan(c.options, cancel)) {
+    let options = c.options.clone();
+    let plans = match cancellable(|cancel| Plan::scan_all(c.options, cancel, &Found::default())) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("Destino inválido: {e}");
@@ -72,13 +81,15 @@ fn copy(mut c: Copy) -> bool {
         eprintln!("Cancelado. Nada foi alterado.");
         return false;
     }
-    if let Some(n) = plan.missing_space().filter(|_| !c.ignore_space) {
+    if let Some((dest, n)) = Plan::missing_space_for(&plans).filter(|_| !c.ignore_space) {
+        let place = if plans.len() > 1 { format!("em {}", dest.display()) } else { "no destino".into() };
         eprintln!(
-            "Faltam {} no destino. Nada foi alterado.\nLibere espaço ou use --ignore-space para tentar assim mesmo.",
+            "Faltam {} {place}. Nada foi alterado.\nLibere espaço ou use --ignore-space para tentar assim mesmo.",
             cli::bytes(n)
         );
         return false;
     }
+    let plan = &plans[0];
     let (from, to) = plan.disks();
     println!(
         "{} {}, {}  ({} para {})",
@@ -93,14 +104,19 @@ fn copy(mut c: Copy) -> bool {
             println!("Disco testado: {}, {}", i.name, cli::speed(s));
         }
     }
-    if plan.conflict_count() > 0 {
-        println!("{} no destino", cli::plural(plan.conflict_count() as u64, "já existe", "já existem"));
+    if plans.len() > 1 {
+        println!("{} destinos ao mesmo tempo", plans.len());
+    }
+    let conflicts: usize = plans.iter().map(|p| p.conflict_count()).sum();
+    if conflicts > 0 {
+        println!("{} no destino", cli::plural(conflicts as u64, "já existe", "já existem"));
     }
 
-    let job = Job::start(plan);
+    let job = Group::start(plans);
     let screen = stdout().is_terminal();
     let mut notice = None;
     let mut peak = 0;
+    let (mut waiting, mut unlocking) = (false, false);
     for tick in 0u32.. {
         if job.finished() {
             break;
@@ -108,9 +124,22 @@ fn copy(mut c: Copy) -> bool {
         std::thread::sleep(Duration::from_millis(20));
         let s = job.snapshot();
         peak = peak.max(s.threads);
-        // Não há a quem perguntar: disco cheio ou desconectado encerra com erro.
-        if s.notice.is_some() || platform::interrupted() {
+        let tell = |now: bool, before: &mut bool, msg: &str| {
+            if now && !*before {
+                eprintln!("{}{msg}", if screen { "\r\x1b[K" } else { "" });
+            }
+            *before = now;
+        };
+        let wait = s.reconnecting && !c.no_wait;
+        tell(wait, &mut waiting, "O disco ou a rede parou de responder. Esperando voltar (Ctrl+C cancela).");
+        let msg = "Há arquivos em uso. O Windows pode pedir permissão de administrador para copiá-los.";
+        tell(s.unlocking > 0, &mut unlocking, msg);
+        // Não há a quem perguntar: disco cheio encerra com erro.
+        if (s.notice.is_some() && !wait) || platform::interrupted() {
             notice = s.notice.or(Some("Interrompido.".into()));
+            if s.reconnecting {
+                notice = Some("O disco ou a rede parou de responder.".into());
+            }
             job.cancel();
             break;
         }
@@ -133,7 +162,118 @@ fn copy(mut c: Copy) -> bool {
     if let Some(n) = &notice {
         let _ = writeln!(stderr(), "{n} O que já foi concluído ficou no destino.");
     }
-    s.files_failed == 0 && !s.cancelled && notice.is_none()
+    let script = notice.is_some() || run_after(&options, &s);
+    s.files_failed == 0 && !s.cancelled && notice.is_none() && script
+}
+/// Roda o comando do fim e espera. `false` se ele falhou.
+fn run_after(options: &becopy::Options, s: &Snapshot) -> bool {
+    let why = match after::start(options, s, false) {
+        None => return true,
+        Some(r) => match r.and_then(|mut c| c.wait()) {
+            Ok(status) if status.success() => return true,
+            Ok(status) => format!("terminou com erro ({status})"),
+            Err(e) => format!("não pôde ser iniciado: {e}"),
+        },
+    };
+    eprintln!("O comando do fim {why}");
+    false
+}
+
+/// Acompanha um trabalho que não é cópia, com a barra de andamento, até `f` voltar.
+fn follow<T: Send>(f: impl FnOnce(&Progress) -> T + Send) -> (T, Progress) {
+    let p = Progress::default();
+    let screen = stdout().is_terminal();
+    let result = std::thread::scope(|s| {
+        let work = s.spawn(|| f(&p));
+        while !work.is_finished() {
+            std::thread::sleep(Duration::from_millis(20));
+            if platform::interrupted() {
+                p.cancel();
+            }
+            if screen {
+                let (done, total) = (p.bytes_done.load(Relaxed), p.bytes_total.load(Relaxed));
+                let s = Snapshot {
+                    bytes_done: done,
+                    bytes_total: total,
+                    work_done: done,
+                    work_total: total,
+                    ..Default::default()
+                };
+                print!("\r{}\x1b[K", cli::progress(&s, false));
+                let _ = stdout().flush();
+            }
+        }
+        work.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    });
+    if screen {
+        print!("\r\x1b[K");
+    }
+    print_issues(&p.issues(), true);
+    (result, p)
+}
+/// Encerra um trabalho: resumo e se deu certo.
+fn conclude(p: &Progress, one: &str, many: &str) -> bool {
+    let failed = p.files_failed.load(Relaxed);
+    let mut line = cli::plural(p.files_done.load(Relaxed), one, many);
+    if failed > 0 {
+        line += &format!(", {}", cli::plural(failed, "falha", "falhas"));
+    }
+    println!("{line}, {}", cli::bytes(p.bytes_done.load(Relaxed)));
+    if p.cancelled() {
+        eprintln!("Interrompido.");
+    }
+    failed == 0 && !p.cancelled()
+}
+fn make_checksums(c: &Checksum) -> bool {
+    let (made, p) = follow(|p| checksum::create(&c.roots, c.output.as_deref(), c.algorithm, p));
+    match made {
+        Ok(Some(path)) => println!("Gravado em {}", path.display()),
+        Ok(None) if p.cancelled() => {}
+        Ok(None) => println!("Não há arquivos para ler."),
+        Err(e) => {
+            eprintln!("Não foi possível gravar os checksums: {e}");
+            return false;
+        }
+    }
+    conclude(&p, "arquivo lido", "arquivos lidos")
+}
+fn check(files: &[std::path::PathBuf]) -> bool {
+    let mut ok = true;
+    for f in files {
+        let (result, p) = follow(|p| checksum::check(f, p));
+        if let Err(e) = result {
+            eprintln!("Não foi possível conferir {}: {e}", f.display());
+            ok = false;
+            continue;
+        }
+        ok &= conclude(&p, "arquivo confere", "arquivos conferem");
+        if p.cancelled() {
+            return false;
+        }
+    }
+    ok
+}
+/// Exclusão segura. Só exclui com --confirm.
+fn erase_all(e: &Erase) -> bool {
+    let (found, p) = follow(|p| erase::list(&e.roots, p));
+    if p.cancelled() || p.files_failed.load(Relaxed) > 0 {
+        eprintln!("Nada foi excluído.");
+        return false;
+    }
+    for f in &found {
+        println!("  {}", f.display());
+    }
+    let files = cli::plural(p.files_total.load(Relaxed), "arquivo", "arquivos");
+    println!("{files}, {}", cli::bytes(p.bytes_total.load(Relaxed)));
+    if !e.confirmed {
+        println!("Nada foi excluído. Para sobrescrever e excluir, sem volta, repita com --confirm.");
+        return true;
+    }
+    let (_, p) = follow(|p| {
+        let roots = erase::list(&found, p);
+        erase::run(&roots, e.passes, p);
+    });
+    conclude(&p, "arquivo excluído", "arquivos excluídos")
 }
 
 fn print_issues(issues: &[Issue], details: bool) {
@@ -144,6 +284,7 @@ fn print_issues(issues: &[Issue], details: bool) {
             Kind::Excluded | Kind::Duplicate if !details => continue,
             Kind::Excluded => "de fora",
             Kind::Duplicate => "repetido",
+            Kind::Info => "nota",
         };
         println!("  [{mark}] {}\n      {}", i.path.display(), i.msg);
     }

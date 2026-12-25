@@ -1,4 +1,4 @@
-//! Janela principal: Nova cópia, Limpar pacotes, Opções e Menu da bandeja.
+//! Janela principal: Nova cópia, Limpar pacotes, Ferramentas, Opções e Menu da bandeja.
 
 use crate::app::{self, app};
 use crate::controls::{Buttons, Look};
@@ -6,6 +6,7 @@ use crate::dialogs;
 use crate::frame::{self, BAR, Frame};
 use crate::theme::*;
 use crate::win::{self, Child, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use becopy::checksum::Algorithm;
 use becopy::disks::{self, Catalog, Connected};
 use becopy::operation::Request;
 use becopy::settings::{Packages, Settings, Startup};
@@ -26,9 +27,11 @@ pub const PAGE_COPY: u16 = 100;
 pub const PAGE_CLEAN: u16 = 101;
 pub const PAGE_OPTIONS: u16 = 102;
 pub const PAGE_TRAY: u16 = 103;
-const PAGES: [(u16, &str); 4] = [
+const PAGE_TOOLS: u16 = 142;
+const PAGES: [(u16, &str); 5] = [
     (PAGE_COPY, "Nova cópia"),
     (PAGE_CLEAN, "Limpar pacotes"),
+    (PAGE_TOOLS, "Ferramentas"),
     (PAGE_OPTIONS, "Opções"),
     (PAGE_TRAY, "Menu da bandeja"),
 ];
@@ -54,6 +57,40 @@ pub const PROFILE: [u16; 3] = [130, 131, 132];
 pub const AUTO_START: u16 = 133;
 const STARTUP: [u16; 3] = [134, 135, 136];
 const AUTO_TEST: u16 = 137;
+const HASH_FILES: u16 = 143;
+const HASH_FOLDERS: u16 = 144;
+const CHECK: u16 = 145;
+const ERASE_FILES: u16 = 146;
+const ERASE_FOLDERS: u16 = 147;
+const FOLDERS_ONLY: u16 = 148;
+const LOCKED: u16 = 149;
+const PERMISSIONS: u16 = 150;
+const CHECKSUM: [u16; 3] = [151, 152, 153];
+const AFTER: u16 = 154;
+/// Página Ferramentas: título, explicação e botões de cada uma.
+const TOOLS: [(&str, &str, &[u16]); 3] = [
+    (
+        "Gerar checksums",
+        "Grava um arquivo .sha256 ao lado do que você escolher, para provar depois que nada mudou. \
+         Outros programas também leem esse formato.",
+        &[HASH_FILES, HASH_FOLDERS],
+    ),
+    (
+        "Conferir checksums",
+        "Compara os arquivos com uma lista .md5, .sha1, .sha256 ou .sha512, feita aqui ou por outro \
+         programa.",
+        &[CHECK],
+    ),
+    (
+        "Exclusão segura",
+        "Grava dados aleatórios por cima dos arquivos antes de excluir, para dificultar a recuperação. \
+         Você confirma antes.",
+        &[ERASE_FILES, ERASE_FOLDERS],
+    ),
+];
+/// Largura do campo do comando do fim.
+const AFTER_WIDTH: i32 = 280;
+const TOOL_HEIGHT: i32 = 136;
 /// Itens que podem aparecer no menu da bandeja. A posição é o bit em `Settings::tray_menu`.
 const TRAY_FIRST: u16 = 160;
 pub const TRAY_ITEMS: [&str; 7] = [
@@ -105,6 +142,10 @@ pub struct MainWindow {
     pub buttons: Buttons,
     dest: Cell<HWND>,
     exclude: Cell<HWND>,
+    /// Comando do fim da cópia.
+    after: Cell<HWND>,
+    /// A próxima cópia cria só as pastas. Não fica guardado, para não surpreender depois.
+    folders_only: Cell<bool>,
     page: Cell<u16>,
     sources: RefCell<Vec<PathBuf>>,
     disks: RefCell<Vec<DiskRow>>,
@@ -113,6 +154,7 @@ pub struct MainWindow {
     drop_area: Cell<RECT>,
     dest_area: Cell<RECT>,
     exclude_area: Cell<Option<RECT>>,
+    after_area: Cell<Option<RECT>>,
     scroll: Cell<i32>,
     content: Cell<i32>,
 }
@@ -124,6 +166,8 @@ impl MainWindow {
             buttons: Buttons::default(),
             dest: Cell::new(null_mut()),
             exclude: Cell::new(null_mut()),
+            after: Cell::new(null_mut()),
+            folders_only: Cell::new(false),
             page: Cell::new(PAGE_COPY),
             sources: RefCell::default(),
             disks: RefCell::default(),
@@ -132,6 +176,7 @@ impl MainWindow {
             drop_area: Cell::default(),
             dest_area: Cell::default(),
             exclude_area: Cell::default(),
+            after_area: Cell::default(),
             scroll: Cell::new(0),
             content: Cell::new(0),
         }
@@ -184,7 +229,13 @@ impl MainWindow {
         add(DEST_PICK, "Escolher…", Look::Normal, BACK);
         add(COPY, "Copiar", Look::Primary, BACK);
         add(MOVE, "Mover", Look::Normal, BACK);
+        add(FOLDERS_ONLY, "Só a estrutura de pastas, sem os arquivos", Look::Check, BACK);
         add(REPORT, "Ver relatório…", Look::Normal, BACK);
+        add(HASH_FILES, "Arquivos…", Look::Normal, BACK);
+        add(HASH_FOLDERS, "Pastas…", Look::Normal, BACK);
+        add(CHECK, "Escolher a lista…", Look::Normal, BACK);
+        add(ERASE_FILES, "Arquivos…", Look::Normal, BACK).danger.set(true);
+        add(ERASE_FOLDERS, "Pastas…", Look::Normal, BACK).danger.set(true);
         let group = |ids: [u16; 3], texts: [&str; 3]| {
             ids.iter().zip(texts).for_each(|(id, t)| drop(add(*id, t, Look::Segment, BACK)));
         };
@@ -200,6 +251,13 @@ impl MainWindow {
         win::set_text(self.exclude.get(), app().settings().exclude);
         switch(INSTALLERS, "Deixar instaladores de fora");
         switch(VERIFY, "Conferir depois de copiar");
+        switch(LOCKED, "Copiar arquivos em uso");
+        switch(PERMISSIONS, "Copiar as permissões");
+        group(CHECKSUM, ["Não", "MD5", "SHA-256"]);
+        self.after.set(edit(AFTER));
+        let hint = win::wide("C:\\scripts\\fim.bat");
+        win::send(self.after.get(), EM_SETCUEBANNER, 1, hint.as_ptr() as LPARAM);
+        win::set_text(self.after.get(), app().settings().after);
         group(PROFILE, ["Leve", "Automático", "Máximo"]);
         switch(AUTO_TEST, "Testar os discos novos");
         for id in (DISK_FIRST..).take(DISKS_MAX) {
@@ -271,6 +329,12 @@ impl MainWindow {
         b.set_on(BUILDS, c.builds);
         b.set_on(INSTALLERS, c.skip_installers);
         b.set_on(VERIFY, c.verify);
+        b.set_on(LOCKED, c.locked_files);
+        b.set_on(PERMISSIONS, c.permissions);
+        let sums = [None, Some(Algorithm::Md5), Some(Algorithm::Sha256)];
+        // Outro algoritmo, escolhido direto no arquivo de opções, não acende nenhum botão.
+        pick(CHECKSUM, sums.iter().position(|a| *a == c.checksum).unwrap_or(sums.len()));
+        b.set_on(FOLDERS_ONLY, self.folders_only.get());
         b.set_on(AUTO_TEST, self.auto_test.get());
         b.set_on(AUTO_START, starts);
         b.get(PURGE).enable(c.packages == Packages::Skip);
@@ -292,19 +356,15 @@ impl MainWindow {
             b.get(id).enable(free);
         }
         let any = !self.sources.borrow().is_empty();
-        let ready = any && self.destination().is_some();
+        let ready = any && !self.destinations().is_empty();
         b.get(COPY).enable(ready);
-        b.get(MOVE).enable(ready);
+        b.get(MOVE).enable(ready && !self.folders_only.get());
         b.get(CLEAR).enable(any);
         win::invalidate(self.hwnd.get());
     }
-    /// Caminhos colados costumam vir entre aspas.
-    fn destination(&self) -> Option<PathBuf> {
-        let text = win::text(self.dest.get());
-        let text = text.trim_matches(|c: char| c.is_whitespace() || c == '"');
-        // "D:" sozinho seria a pasta atual do disco D.
-        let root = if text.len() == 2 && text.ends_with(':') { "\\" } else { "" };
-        (!text.is_empty()).then(|| format!("{text}{root}").into())
+    /// Os destinos escritos no campo, separados por ponto e vírgula.
+    fn destinations(&self) -> Vec<PathBuf> {
+        split_destinations(&win::text(self.dest.get()), |p| p.is_dir())
     }
 
     // ------------------------------------------------------------ montagem
@@ -330,6 +390,18 @@ impl MainWindow {
             row("Arquivos repetidos", "Se vinculados, editar um altera os outros", &DEDUP),
             row("Deixar de fora", "Instaladores (.msi, setup.exe) e outros nomes ou curingas", &[INSTALLERS]),
             row("Conferir depois de copiar", "Relê o destino e compara. Mover sempre confere", &[VERIFY]),
+            row(
+                "Copiar arquivos em uso",
+                "Se houver algum, o Windows pede permissão de administrador no fim",
+                &[LOCKED],
+            ),
+            row(
+                "Copiar as permissões",
+                "Quem pode abrir e alterar cada item, só em discos NTFS",
+                &[PERMISSIONS],
+            ),
+            row("Gravar checksums no destino", "Um arquivo com o hash de tudo o que foi copiado", &CHECKSUM),
+            row("Ao terminar, executar", "O resultado vai na variável BECOPY_STATUS", &[]),
             row("Desempenho", "Quanto do processador e da memória a cópia pode usar", &PROFILE),
             row(
                 "Testar os discos novos",
@@ -400,12 +472,26 @@ impl MainWindow {
         y += s(56);
         b.place(COPY, left, y, s(130), s(38), on);
         b.place(MOVE, left + s(138), y, s(130), s(38), on);
+        b.place(FOLDERS_ONLY, left, y + s(48), b.get(FOLDERS_ONLY).width(), s(28), on);
+
+        // Ferramentas
+        let mut top = bar + s(60);
+        for (_, _, ids) in TOOLS {
+            let mut x = left;
+            for id in ids {
+                let bw = b.get(*id).width();
+                b.place(*id, x, top + s(76), bw, button, page == PAGE_TOOLS);
+                x += bw + s(6);
+            }
+            top += s(TOOL_HEIGHT);
+        }
 
         // Limpar pacotes
         let on = page == PAGE_CLEAN;
         b.place(CLEAN_PICK, left, bar + s(150), b.get(CLEAN_PICK).width(), s(38), on);
         let report = b.get(REPORT).width();
-        let on = (on || page == PAGE_COPY) && app().last().is_some_and(|l| l.has_report());
+        let on =
+            (on || page == PAGE_COPY || page == PAGE_TOOLS) && app().last().is_some_and(|l| l.has_report());
         b.place(REPORT, right - report, h - s(56), report, button, on);
 
         // Opções
@@ -415,6 +501,7 @@ impl MainWindow {
         self.scroll.set(self.scroll.get().clamp(0, (self.content.get() - (h - top)).max(0)));
         let mut y = top - self.scroll.get();
         self.exclude_area.set(None);
+        self.after_area.set(None);
         for item in &rows {
             let show = on && y + s(14) >= top && y + row <= h;
             let middle = y + (row - s(30)) / 2;
@@ -424,7 +511,12 @@ impl MainWindow {
                 x -= bw;
                 b.place(*id, x, middle, bw, s(30), show);
             }
-            if item.ids[0] == INSTALLERS {
+            if item.ids.is_empty() {
+                let area = rect(right - s(AFTER_WIDTH), middle, right, middle + s(30));
+                self.after_area.set(show.then_some(area));
+                let inside = s(AFTER_WIDTH - 16);
+                win::place(self.after.get(), area.left + s(8), middle + s(5), inside, edit, show);
+            } else if item.ids[0] == INSTALLERS {
                 let area = rect(x - s(162), middle, x - s(12), middle + s(30));
                 self.exclude_area.set(show.then_some(area));
                 win::place(self.exclude.get(), area.left + s(8), middle + s(5), s(134), edit, show);
@@ -466,6 +558,15 @@ impl MainWindow {
                 c.text(&app().busy_text(), busy, Font::Text, MUTED, LEFT);
             }
             PAGE_OPTIONS => self.paint_options(c, r, left, right),
+            PAGE_TOOLS => {
+                let mut y = top + s(60);
+                for (title, help, _) in TOOLS {
+                    c.text(title, rect(left, y, right, y + s(24)), Font::Bold, INK, LEFT);
+                    c.text(help, rect(left, y + s(26), right, y + s(68)), Font::Text, MUTED, WRAP);
+                    y += s(TOOL_HEIGHT);
+                }
+                c.text(&app().busy_text(), busy, Font::Text, MUTED, LEFT);
+            }
             _ => {
                 let help = "Escolha o que aparece ao clicar com o botão direito no ícone ao lado do relógio.";
                 c.text(help, rect(left, top + s(52), right, top + s(82)), Font::Text, MUTED, LEFT);
@@ -502,7 +603,8 @@ impl MainWindow {
             c.text(&format!("e mais {more}"), line(shown), Font::Text, MUTED, LEFT);
         }
         let dest = self.dest_area.get();
-        c.text("Destino", rect(left, dest.top - s(26), right, dest.top - s(2)), Font::Small, MUTED, LEFT);
+        let label = "Destino. Para copiar para vários ao mesmo tempo, separe com ponto e vírgula";
+        c.text(label, rect(left, dest.top - s(26), right, dest.top - s(2)), Font::Small, MUTED, LEFT);
         c.round(dest, s(6), FIELD, Some(LINE));
         let settings = app().settings();
         let packages = ["pergunta antes", "ficam de fora", "copia tudo"][settings.packages as usize];
@@ -518,12 +620,15 @@ impl MainWindow {
             let mut y = top - self.scroll.get();
             for item in self.rows() {
                 let mut used: i32 = item.ids.iter().map(|id| self.control_width(*id)).sum();
-                if item.ids[0] == INSTALLERS {
-                    used += s(170);
+                match item.ids.first() {
+                    None => used = s(AFTER_WIDTH),
+                    Some(&INSTALLERS) => used += s(170),
+                    _ => {}
                 }
                 let edge = right - used - s(12);
                 // O botão de um disco em teste fica desligado, mas a linha continua valendo.
-                let live = item.ids[0] >= DISK_FIRST || self.buttons.get(item.ids[0]).enabled();
+                let off = |id: &u16| *id < DISK_FIRST && !self.buttons.get(*id).enabled();
+                let live = !item.ids.first().is_some_and(off);
                 let ink = if live { INK } else { OFF };
                 c.text(&item.title, rect(left, y + s(7), edge, y + s(28)), Font::Text, ink, LEFT);
                 c.text(&item.sub, rect(left, y + s(27), edge, y + s(46)), Font::Small, MUTED, LEFT);
@@ -531,7 +636,7 @@ impl MainWindow {
                 y += row;
             }
         });
-        if let Some(area) = self.exclude_area.get() {
+        for area in [self.exclude_area.get(), self.after_area.get()].into_iter().flatten() {
             c.round(area, s(6), FIELD, Some(LINE));
         }
         let (view, content) = (r.bottom - top, self.content.get());
@@ -629,6 +734,10 @@ impl MainWindow {
                             let text = win::text(self.exclude.get());
                             app().change(|c| c.exclude = text);
                         }
+                        AFTER => {
+                            let text = win::text(self.after.get());
+                            app().change(|c| c.after = text);
+                        }
                         _ => {}
                     }
                 } else if let Some(id) = self.buttons.clicked(w) {
@@ -658,7 +767,7 @@ impl MainWindow {
             }
             WM_DPICHANGED => {
                 app::apply_dpi(h, l);
-                for e in [self.dest.get(), self.exclude.get()] {
+                for e in [self.dest.get(), self.exclude.get(), self.after.get()] {
                     let old = win::send(e, WM_GETFONT, 0, 0) as win::HFONT;
                     win::set_font(e, new_font(14, 400));
                     delete_font(old);
@@ -679,7 +788,7 @@ impl MainWindow {
         }
         win::default_proc(h, m, w, l)
     }
-    /// Arquivos arrastados para a janela. Uma pasta solta sobre "Destino" vira o destino.
+    /// Arquivos arrastados para a janela. Pastas soltas sobre "Destino" viram o destino.
     fn dropped(&self, w: WPARAM) {
         let (files, p) = dialogs::dropped(w);
         // SAFETY: ponteiro válido.
@@ -687,11 +796,8 @@ impl MainWindow {
         if self.page.get() != PAGE_COPY {
             self.set_page(PAGE_COPY);
             self.layout();
-        } else if let [folder] = &files[..]
-            && on_dest
-            && folder.is_dir()
-        {
-            return win::set_text(self.dest.get(), folder);
+        } else if on_dest && files.iter().all(|f| f.is_dir()) {
+            return win::set_text(self.dest.get(), join_destinations(&files));
         }
         self.add_sources(files);
         win::to_front(self.hwnd.get());
@@ -701,7 +807,7 @@ impl MainWindow {
         let h = self.hwnd.get();
         let change = |f: &dyn Fn(&mut Settings)| app().change(|c| f(c));
         match id {
-            PAGE_COPY..=PAGE_TRAY => {
+            PAGE_COPY..=PAGE_TRAY | PAGE_TOOLS => {
                 self.set_page(id);
                 self.layout();
             }
@@ -723,16 +829,39 @@ impl MainWindow {
             },
             CLEAR => self.sources.borrow_mut().clear(),
             DEST_PICK => {
-                if let Some(p) = dialogs::browse(h, true, false).first() {
-                    win::set_text(self.dest.get(), p);
+                let picked = dialogs::browse(h, true, true);
+                if !picked.is_empty() {
+                    win::set_text(self.dest.get(), join_destinations(&picked));
                 }
             }
             COPY | MOVE => {
+                let mut dests = self.destinations();
                 let sources = std::mem::take(&mut *self.sources.borrow_mut());
-                if let Some(dest) = self.destination()
-                    && !sources.is_empty()
-                {
-                    app().copy(sources, dest, id == MOVE, false);
+                if !dests.is_empty() && !sources.is_empty() {
+                    let dest = dests.remove(0);
+                    let folders_only = self.folders_only.take();
+                    app().copy_with(sources, dest, id == MOVE, false, |o| {
+                        o.also = dests;
+                        o.folders_only = folders_only;
+                    });
+                }
+            }
+            FOLDERS_ONLY => self.folders_only.set(!self.folders_only.get()),
+            HASH_FILES | HASH_FOLDERS => {
+                let roots = dialogs::browse(h, id == HASH_FOLDERS, true);
+                if !roots.is_empty() {
+                    app().start_tool(Request::Hash { roots, algorithm: Algorithm::default() });
+                }
+            }
+            CHECK => {
+                if let Some(file) = dialogs::browse_checksum(h) {
+                    app().start_tool(Request::Check { file });
+                }
+            }
+            ERASE_FILES | ERASE_FOLDERS => {
+                let roots = dialogs::browse(h, id == ERASE_FOLDERS, true);
+                if !roots.is_empty() {
+                    app().start_tool(Request::Erase { roots, passes: 1 });
                 }
             }
             REPORT => {
@@ -744,6 +873,8 @@ impl MainWindow {
             BUILDS => change(&|c| c.builds = !c.builds),
             INSTALLERS => change(&|c| c.skip_installers = !c.skip_installers),
             VERIFY => change(&|c| c.verify = !c.verify),
+            LOCKED => change(&|c| c.locked_files = !c.locked_files),
+            PERMISSIONS => change(&|c| c.permissions = !c.permissions),
             AUTO_START => win::set_runs_at_startup(!win::runs_at_startup()),
             AUTO_TEST => self.set_auto_test(!self.auto_test.get()),
             RESET => self.reset(),
@@ -762,6 +893,8 @@ impl MainWindow {
             let profile = [Profile::Light, Profile::Auto, Profile::Max][i];
             app().change(|c| c.profile = profile);
             app().windows().iter().filter(|w| w.active()).for_each(|w| w.set_profile(profile));
+        } else if let Some(i) = at(CHECKSUM) {
+            app().change(|c| c.checksum = [None, Some(Algorithm::Md5), Some(Algorithm::Sha256)][i]);
         } else if let Some(i) = at(STARTUP) {
             app().change(|c| c.startup = [Startup::Tray, Startup::Minimized, Startup::Window][i]);
         } else if let Some(i) = id.checked_sub(DISK_FIRST).map(usize::from) {
@@ -780,6 +913,7 @@ impl MainWindow {
             // O aviso da bandeja não é uma opção: quem já viu não precisa ver de novo.
             app().change(|c| *c = Settings { tray_notice: c.tray_notice, ..Settings::default() });
             win::set_text(self.exclude.get(), "");
+            win::set_text(self.after.get(), "");
             win::set_runs_at_startup(false);
             self.set_auto_test(true);
         }
@@ -789,6 +923,27 @@ impl MainWindow {
         Request::Clean { roots, builds: app().settings().builds }
     }
 }
+fn join_destinations(all: &[PathBuf]) -> String {
+    all.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; ")
+}
+/// Separa os destinos por ponto e vírgula. O Windows aceita esse caractere em nomes, então um texto
+/// que já é uma pasta vale inteiro.
+fn split_destinations(text: &str, exists: impl Fn(&std::path::Path) -> bool) -> Vec<PathBuf> {
+    // Caminhos colados costumam vir entre aspas.
+    let clean = |t: &str| {
+        let t = t.trim_matches(|c: char| c.is_whitespace() || c == '"');
+        // "D:" sozinho seria a pasta atual do disco D.
+        let root = if t.len() == 2 && t.ends_with(':') { "\\" } else { "" };
+        (!t.is_empty()).then(|| PathBuf::from(format!("{t}{root}")))
+    };
+    if let Some(whole) = clean(text)
+        && exists(&whole)
+    {
+        return vec![whole];
+    }
+    text.split(';').filter_map(clean).collect()
+}
+
 impl DiskRow {
     fn key(&self) -> Option<&String> {
         self.disk.info.identity.as_ref().map(|i| &i.key)
@@ -811,5 +966,20 @@ impl DiskState {
                 format!("{}/s em sequência, rende até {threads}, testado {age}", bytes(s.sequential))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn several_destinations_in_one_field() {
+        let split = |t: &str| split_destinations(t, |p| p.to_str() == Some(r"C:\a;b"));
+        let paths = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(split(r#" "C:\um dois" ; D: ;; E:\x "#), paths(&[r"C:\um dois", r"D:\", r"E:\x"]));
+        assert_eq!(split(r"C:\a;b"), paths(&[r"C:\a;b"]));
+        assert!(split(" ; ").is_empty());
+        assert_eq!(split(&join_destinations(&paths(&["a", "b"]))), paths(&["a", "b"]));
     }
 }

@@ -174,6 +174,9 @@ impl CopyWindow {
     pub fn verb(&self) -> &'static str {
         match &self.operation.borrow().request {
             r if r.is_clean() => "Limpando",
+            Request::Hash { .. } => "Calculando",
+            Request::Check { .. } => "Conferindo",
+            Request::Erase { .. } => "Excluindo",
             r if r.is_move() => "Movendo",
             _ => "Copiando",
         }
@@ -183,6 +186,12 @@ impl CopyWindow {
     }
     fn is_move(&self) -> bool {
         self.operation.borrow().request.is_move()
+    }
+    /// Checksums e exclusão segura: o resultado é o que a pessoa quer ver, então a janela não se
+    /// fecha sozinha no fim.
+    fn is_tool(&self) -> bool {
+        use Request::{Check, Erase, Hash};
+        matches!(self.operation.borrow().request, Hash { .. } | Check { .. } | Erase { .. })
     }
     /// Com conferência, cada byte é trabalhado duas vezes.
     fn verifies(&self) -> bool {
@@ -209,6 +218,16 @@ impl CopyWindow {
         let width = |id| b.get(id).width();
         let mut list_top = None;
         match stage {
+            Stage::AskErase => {
+                y += s(112);
+                let gone = "Sem volta: não vão para a Lixeira";
+                b.get(PACKAGES_1).danger.set(true);
+                b.get(PACKAGES_1).set_label("Sobrescrever e excluir", gone);
+                b.get(PACKAGES_2).set_label("Não excluir nada", "");
+                put(PACKAGES_1, m, y, right - m, s(56));
+                put(PACKAGES_2, m, y + s(62), right - m, s(40));
+                y += s(118);
+            }
             Stage::AskPackages | Stage::AskConflicts => {
                 y += s(if stage == Stage::AskPackages { 92 } else { 62 });
                 if self.is_clean() {
@@ -256,17 +275,19 @@ impl CopyWindow {
                 }
                 y += s(48);
             }
-            Stage::Reading | Stage::Copying | Stage::Purging => {
+            Stage::Reading | Stage::Working | Stage::Copying | Stage::Purging => {
                 let copying = stage == Stage::Copying;
                 let full = app().settings().details && copying;
                 put(CANCEL, right - s(30), y + s(24), s(30), s(30));
-                if copying {
+                if copying || stage == Stage::Working {
                     put(PAUSE, right - s(62), y + s(24), s(30), s(30));
                 }
                 y += s(64);
                 self.chart.set(rect(m, y, right, y + s(if full { 96 } else { 14 })));
                 y = self.chart.get().bottom + s(12);
                 if self.notice.borrow().is_some() {
+                    let waiting = self.status.borrow().copy.reconnecting;
+                    b.get(RESUME).set_label(if waiting { "Tentar agora" } else { "Continuar" }, "");
                     put(RESUME, right - width(RESUME), y + s(2), width(RESUME), s(32));
                     y += s(46);
                 }
@@ -345,7 +366,7 @@ impl CopyWindow {
         let (stage, notice) = (status.stage, status.copy.notice.clone());
         self.buttons.set_on(PAUSE, status.copy.paused);
         *self.status.borrow_mut() = status;
-        let question = matches!(stage, Stage::AskPackages | Stage::AskConflicts);
+        let question = matches!(stage, Stage::AskPackages | Stage::AskConflicts | Stage::AskErase);
         let asking = question || notice.is_some();
         let changed =
             stage != self.shown.get() || self.notice.replace(notice) != self.status.borrow().copy.notice;
@@ -417,6 +438,9 @@ impl CopyWindow {
         let s = self.status.borrow().clone();
         let summary = match &self.operation.borrow().request {
             Request::Clean { .. } => clean_summary(&s),
+            Request::Hash { .. } => tool_summary(&s, "arquivo lido", "arquivos lidos"),
+            Request::Check { .. } => tool_summary(&s, "arquivo confere", "arquivos conferem"),
+            Request::Erase { .. } => tool_summary(&s, "arquivo excluído", "arquivos excluídos"),
             Request::Copy { options, .. } => {
                 if self.cut && !s.copy.cancelled && s.copy.files_failed == 0 {
                     dialogs::forget_cut(app().hub(), &options.sources[0]);
@@ -434,7 +458,7 @@ impl CopyWindow {
         *self.summary.borrow_mut() = summary.clone();
         app().set_last(self.hwnd, summary);
         let attention = self.issues.borrow().iter().any(|i| matches!(i.kind, Kind::Error | Kind::Warning));
-        if attention && !s.copy.cancelled {
+        if (attention || self.is_tool()) && !s.copy.cancelled {
             self.layout();
             self.show(false);
             app::flash(self.hwnd);
@@ -462,6 +486,8 @@ impl CopyWindow {
             Stage::AskPackages => "Pacotes encontrados",
             Stage::AskConflicts => "Substituir ou pular arquivos",
             Stage::Purging => "Excluindo pacotes",
+            Stage::AskErase => "Exclusão segura",
+            Stage::Working => self.verb(),
             Stage::Done => "Relatório",
             Stage::Copying => &state,
         };
@@ -484,6 +510,15 @@ impl CopyWindow {
                 if self.is_clean() {
                     c.round(self.list_box.get(), s(4), FIELD, Some(LINE));
                 }
+            }
+            Stage::AskErase => {
+                let n = plural(copy.files_total, "arquivo", "arquivos");
+                c.text(&format!("Excluir {n}?"), line(y, 28), Font::Head, INK, LEFT);
+                let size = format!("{} de conteúdo serão sobrescritos", bytes(copy.bytes_total));
+                c.text(&size, line(y + s(34), 20), Font::Text, MUTED, LEFT);
+                let note = "Em SSD e pendrive, o próprio disco pode guardar cópias antigas que nenhum \
+                            programa alcança.";
+                c.text(note, line(y + s(58), 40), Font::Text, AMBER, WRAP);
             }
             Stage::AskConflicts => {
                 let n = plural(
@@ -510,6 +545,11 @@ impl CopyWindow {
                     (Stage::Reading, true) => "Procurando pastas de pacotes",
                     (Stage::Reading, _) => "Lendo tudo antes de começar",
                     (_, true) => "Excluindo as pastas de pacotes",
+                    (Stage::Working, _) => match &self.operation.borrow().request {
+                        Request::Hash { .. } => "Calculando os checksums",
+                        Request::Check { .. } => "Comparando os arquivos com os checksums",
+                        _ => "Sobrescrevendo e excluindo",
+                    },
                     _ => "Tudo foi movido. Falta excluir os pacotes da origem",
                 };
                 let big = match stage {
@@ -526,7 +566,7 @@ impl CopyWindow {
                     c.text(above, line(y, 20), Font::Text, MUTED, LEFT);
                 }
                 c.text(&big, rect(m, y + s(24), right - s(70), y + s(54)), Font::Percent, INK, LEFT);
-                self.paint_chart(c, &status, stage != Stage::Copying);
+                self.paint_chart(c, &status, !matches!(stage, Stage::Copying | Stage::Working));
                 self.paint_details(c, &status, right);
                 c.fill(rect(0, r.bottom - s(41), r.right, r.bottom - s(40)), LINE);
             }
@@ -538,7 +578,10 @@ impl CopyWindow {
         let Request::Copy { options, .. } = &operation.request else { return };
         let source = options.sources.first().map_or(Path::new(""), PathBuf::as_path);
         let from = place_name(source.parent().unwrap_or(source));
-        let to = place_name(&std::path::absolute(&options.dest).unwrap_or(options.dest.clone()));
+        let mut to = place_name(&std::path::absolute(&options.dest).unwrap_or(options.dest.clone()));
+        if !options.also.is_empty() {
+            to += &format!(" e mais {}", options.also.len());
+        }
         let start = format!("{} {} de ", self.verb(), plural(files, "item", "itens"));
         let width = |t: &str| c.width(t, Font::Text);
         let mut x = s(MARGIN);
@@ -619,6 +662,10 @@ impl CopyWindow {
             return;
         }
         let name = copy.current.as_ref().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
+        let name = match copy.unlocking {
+            0 => name.into_owned(),
+            n => format!("Preparando {} em uso", plural(n, "arquivo", "arquivos")),
+        };
         let time = match copy.remaining {
             _ if copy.paused => "Pausado".into(),
             Some(t) => remaining(t),
@@ -639,7 +686,7 @@ impl CopyWindow {
         let active = app().active() as u64;
         add(if active > 1 { active } else { 0 }, "operação", "operações");
         for (label, value) in [
-            ("Nome:", &*name),
+            ("Nome:", &name),
             ("Tempo restante:", &time),
             ("Itens restantes:", &left),
             ("Threads:", &threads),
@@ -713,6 +760,9 @@ impl CopyWindow {
                 self.always.set(!self.always.get());
                 self.buttons.set_on(ALWAYS, self.always.get());
             }
+            PACKAGES_1 | PACKAGES_2 if self.shown.get() == Stage::AskErase => {
+                self.operation.borrow().answer_erase(id == PACKAGES_1);
+            }
             PACKAGES_1..=PACKAGES_3 => {
                 let answers = self.package_answers();
                 let Some((choice, ..)) = answers.get((id - PACKAGES_1) as usize) else { return };
@@ -764,6 +814,7 @@ fn kind_name(k: Kind) -> &'static str {
         Kind::Warning => "Aviso",
         Kind::Excluded => "Pacote ou filtro",
         Kind::Duplicate => "Repetido",
+        Kind::Info => "Nota",
     }
 }
 /// Nome de uma pasta para mostrar. A raiz de um disco não tem nome próprio.
@@ -791,6 +842,17 @@ fn clean_summary(s: &Status) -> String {
     let mut t = format!("{gone}, {}", plural(c.purged_files, "arquivo", "arquivos"));
     if c.packages_kept == 0 {
         t += &format!(", {} liberados", bytes(s.packages.bytes));
+    }
+    t
+}
+fn tool_summary(s: &Status, one: &str, many: &str) -> String {
+    let c = &s.copy;
+    if c.cancelled {
+        return "Cancelado".into();
+    }
+    let mut t = format!("{}, {}", plural(c.files_done, one, many), bytes(c.bytes_done));
+    if c.files_failed > 0 {
+        t += &format!(" · {}", plural(c.files_failed, "falha", "falhas"));
     }
     t
 }
