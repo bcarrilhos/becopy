@@ -1,5 +1,6 @@
 //! Testes do motor de ponta a ponta, em arquivos de verdade. Rodam em todos os sistemas.
 
+use becopy::disks::Catalog;
 use becopy::{Dedup, Job, Options, Plan, Policy, Snapshot, packages};
 use std::collections::BTreeMap;
 use std::fs;
@@ -567,4 +568,33 @@ fn ntfs_streams() {
         let mark = format!("{}:Zone.Identifier", t.path(name).display());
         assert_eq!(fs::read(mark).unwrap(), b"[ZoneTransfer]\r\nZoneId=3\r\n");
     }
+}
+
+/// Um disco desconhecido é medido durante a leitura das origens e reconhecido na cópia seguinte.
+#[test]
+fn unknown_disks_are_learned() {
+    let t = Temp::new();
+    for i in 0..2000 {
+        t.write(&format!("src/p{}/f{i}", i % 50), noise(500, i));
+    }
+    for i in 0..5 {
+        t.write(&format!("src/g{i}.bin"), noise(60 * MB, 5000 + i));
+    }
+    let file = t.path("state/disks.tsv");
+    let options =
+        |dest| Options { known_disks: Some(file.clone()), test_disks: true, ..t.options(&["src"], dest) };
+    let plan = Plan::scan(options("a"), &AtomicBool::new(false)).unwrap();
+    println!("medido: {:?}", plan.tested);
+    // Sem identificação do disco (tmpfs, por exemplo) não há o que guardar.
+    if becopy::platform::disk_info(&t.0).identity.is_some() {
+        assert_eq!(plan.tested.len(), 1);
+        assert_eq!(Catalog::load(&file).unwrap().disks.len(), 1);
+    }
+    let mut job = Job::start(plan);
+    job.wait();
+    assert_eq!(job.snapshot().files_failed, 0);
+    assert_same(&t.path("src"), &t.path("a/src"));
+
+    let again = Plan::scan(options("b"), &AtomicBool::new(false)).unwrap();
+    assert!(again.tested.is_empty(), "o disco já era conhecido");
 }

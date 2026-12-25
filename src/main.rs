@@ -2,8 +2,9 @@
 
 mod cli;
 
+use becopy::disks::{self, Catalog, Connected};
 use becopy::{Issue, Job, Kind, Plan, Snapshot, packages, platform};
-use cli::{Clean, Command, Copy};
+use cli::{Clean, Command, Copy, Disks};
 use std::io::{IsTerminal, Write, stderr, stdout};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -32,6 +33,7 @@ fn main() -> ExitCode {
         }
         Command::Copy(c) => copy(c),
         Command::Clean(c) => clean(&c),
+        Command::Disks(d) => show_disks(&d),
     };
     if ok { ExitCode::SUCCESS } else { ExitCode::from(FAILED) }
 }
@@ -52,7 +54,11 @@ fn cancellable<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
     })
 }
 
-fn copy(c: Copy) -> bool {
+fn copy(mut c: Copy) -> bool {
+    if let Some(path) = Catalog::default_path() {
+        c.options.test_disks = Catalog::load(&path).is_ok_and(|k| k.auto_test);
+        c.options.known_disks = Some(path);
+    }
     let moving = c.options.move_files;
     let verify = c.options.verify || moving;
     let plan = match cancellable(|cancel| Plan::scan(c.options, cancel)) {
@@ -82,6 +88,11 @@ fn copy(c: Copy) -> bool {
         cli::disk(from),
         cli::disk(to)
     );
+    for d in &plan.tested {
+        if let (Some(i), Some(s)) = (&d.identity, &d.speed) {
+            println!("Disco testado: {}, {}", i.name, cli::speed(s));
+        }
+    }
     if plan.conflict_count() > 0 {
         println!("{} no destino", cli::plural(plan.conflict_count() as u64, "já existe", "já existem"));
     }
@@ -202,4 +213,88 @@ fn clean(c: &Clean) -> bool {
     }
     println!("{}", cli::plural(removed.load(Relaxed), "arquivo excluído", "arquivos excluídos"));
     kept.is_empty()
+}
+
+/// Mostra os discos e, se pedido, testa agora, esquece as medidas ou muda o teste automático.
+fn show_disks(d: &Disks) -> bool {
+    let Some(path) = Catalog::default_path() else {
+        eprintln!("Não achei a pasta do usuário para guardar as medidas.");
+        return false;
+    };
+    let mut found: Vec<Connected> = Vec::new();
+    if d.paths.is_empty() {
+        found = disks::connected();
+    }
+    for p in &d.paths {
+        let info = match p.canonicalize() {
+            Ok(p) => platform::disk_info(&p),
+            Err(e) => {
+                eprintln!("Não foi possível abrir {}: {e}", p.display());
+                return false;
+            }
+        };
+        let Some(i) = &info.identity else {
+            eprintln!("Não dá para reconhecer o disco de {}. Rede não é testada.", p.display());
+            return false;
+        };
+        let volumes = vec![i.root.clone()];
+        found.push(Connected { info, volumes });
+    }
+    let key = |f: &Connected| f.info.identity.as_ref().map(|i| i.key.clone());
+    let chosen: Vec<String> = found.iter().filter_map(key).collect();
+    let mut ok = true;
+    let change = |c: &mut Catalog| {
+        c.auto_test = d.auto_test.unwrap_or(c.auto_test);
+        if d.forget {
+            c.disks.retain(|k| !d.paths.is_empty() && !chosen.contains(&k.key));
+        }
+    };
+    let mut saved = Ok(());
+    if d.forget || d.auto_test.is_some() {
+        saved = Catalog::update(&path, change);
+    }
+    if d.test {
+        saved = saved.and_then(|()| test_disks(&found, &path, &mut ok));
+    }
+    if let Err(e) = saved {
+        eprintln!("Não foi possível guardar em {}: {e}", path.display());
+        return false;
+    }
+    if platform::interrupted() {
+        eprintln!("Interrompido.");
+        return false;
+    }
+    let catalog = Catalog::load(&path).unwrap_or_default();
+    for f in &found {
+        let name = f.info.identity.as_ref().map_or("", |i| &i.name);
+        let volumes: Vec<String> = f.volumes.iter().map(|v| v.display().to_string()).collect();
+        println!("{name} ({})  {}", cli::disk(f.info.kind), volumes.join(" "));
+        match catalog.get(&f.info) {
+            Some(k) => println!("    {}, testado {}", cli::speed(&k.speed), cli::age(k.tested)),
+            None => println!("    ainda não testado"),
+        }
+    }
+    if found.is_empty() {
+        println!("Nenhum disco que possa ser testado.");
+    }
+    println!("Teste automático de discos novos: {}", if catalog.auto_test { "ligado" } else { "desligado" });
+    ok
+}
+/// Testa um disco por vez, para um não atrapalhar a medida do outro.
+fn test_disks(found: &[Connected], path: &std::path::Path, ok: &mut bool) -> std::io::Result<()> {
+    for f in found {
+        let name = f.info.identity.as_ref().map_or("", |i| &i.name);
+        eprintln!("Testando {name}...");
+        match cancellable(|cancel| becopy::measure(&f.volumes, cancel)) {
+            Some(speed) => Catalog::update(path, |c| c.put(&f.info, speed))?,
+            None if platform::interrupted() => return Ok(()),
+            None => {
+                *ok = false;
+                eprintln!(
+                    "  Não deu para testar: é preciso achar uns 256 MB em arquivos legíveis neste disco."
+                );
+            }
+        }
+    }
+    Ok(())
 }

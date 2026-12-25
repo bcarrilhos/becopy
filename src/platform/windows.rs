@@ -13,6 +13,7 @@ use std::time::SystemTime;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::*;
 use windows_sys::Win32::System::Power::*;
@@ -176,12 +177,23 @@ pub(crate) fn flush_for_verify(_: &File) -> io::Result<()> {
 /// Abre sem o cache do Windows, para ler o disco de verdade. Exige buffer, posição e tamanho
 /// múltiplos do setor.
 pub(crate) fn open_verify(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .share_mode(SHARE)
-        .custom_flags(FILE_FLAG_NO_BUFFERING)
-        .open(path)
-        .or_else(|_| open_read(path))
+    open_uncached(path).or_else(|_| open_read(path))
+}
+pub(crate) fn open_uncached(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).share_mode(SHARE).custom_flags(FILE_FLAG_NO_BUFFERING).open(path)
+}
+/// O conteúdo está mesmo no disco? Tocar em um arquivo que só existe na nuvem o baixaria, e
+/// trechos vazios ou comprimidos dariam uma velocidade falsa.
+pub(crate) fn is_local(m: &Metadata) -> bool {
+    const CLOUD: u32 =
+        FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    const PARTIAL: u32 = FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED;
+    let a = m.file_attributes();
+    a & CLOUD == 0 && (m.is_dir() || a & PARTIAL == 0)
+}
+/// Outros volumes só aparecem dentro de uma pasta como links, que a busca já não segue.
+pub(crate) fn volume_of(_: &Metadata) -> u64 {
+    0
 }
 /// Outra abertura do mesmo arquivo. O Windows faz uma operação por vez em cada abertura, então
 /// ler em paralelo exige uma por thread.
@@ -325,10 +337,28 @@ fn ioctl<I, O>(disk: &File, code: u32, input: Option<&I>) -> Option<O> {
     };
     (ok != 0 && n > 0).then_some(out)
 }
+/// Letras dos discos locais.
+pub(crate) fn volumes() -> Vec<PathBuf> {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: sem ponteiros. Evita a janela "insira um disco" em leitores de cartão vazios.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    // SAFETY: sem argumentos.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| PathBuf::from(format!("{}:\\", char::from(b'A' + i))))
+        .filter(|p| {
+            // SAFETY: caminho terminado em zero.
+            let kind = unsafe { GetDriveTypeW(wide(p).as_ptr()) };
+            [DRIVE_REMOVABLE, DRIVE_FIXED].contains(&kind) && free_space(p).is_some()
+        })
+        .collect()
+}
 pub fn disk_info(path: &Path) -> DiskInfo {
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_REMOTE: u32 = 4;
-    let mut info = DiskInfo { kind: Disk::Ssd, device: None };
+    let mut info = DiskInfo::new(Disk::Ssd, None);
     let mut root = [0u16; 1024];
     // SAFETY: tamanho em caracteres, igual ao do vetor.
     if unsafe { GetVolumePathNameW(wide(path).as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
@@ -336,7 +366,7 @@ pub fn disk_info(path: &Path) -> DiskInfo {
     }
     // SAFETY: a chamada anterior terminou o texto em zero.
     match unsafe { GetDriveTypeW(root.as_ptr()) } {
-        DRIVE_REMOTE => return DiskInfo { kind: Disk::Net, device: None },
+        DRIVE_REMOTE => return DiskInfo::new(Disk::Net, None),
         DRIVE_REMOVABLE => info.kind = Disk::Usb,
         _ => {}
     }
@@ -357,10 +387,30 @@ pub fn disk_info(path: &Path) -> DiskInfo {
     // SAFETY: só inteiros.
     let mut query: STORAGE_PROPERTY_QUERY = unsafe { zeroed() };
     query.PropertyId = StorageDeviceProperty;
-    if let Some(d) = ioctl::<_, STORAGE_DEVICE_DESCRIPTOR>(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(&query))
-        && d.BusType == BusTypeUsb
-    {
-        info.kind = Disk::Usb;
+    // Os textos vêm depois da estrutura, no mesmo bloco. u64 garante o alinhamento.
+    type Block = [u64; 128];
+    if let Some(block) = ioctl::<_, Block>(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(&query)) {
+        // SAFETY: o bloco é maior que a estrutura, está alinhado e o que faltou ficou zerado.
+        let d = unsafe { &*block.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>() };
+        if d.BusType == BusTypeUsb {
+            info.kind = Disk::Usb;
+        }
+        let bytes: Vec<u8> = block.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        // Posição zero quer dizer que o disco não informou.
+        let text = |offset: u32| {
+            let rest = bytes.get(offset as usize..).filter(|_| offset > 0).unwrap_or_default();
+            let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+            String::from_utf8_lossy(&rest[..end]).trim().to_string()
+        };
+        let model = format!("{} {}", text(d.VendorIdOffset), text(d.ProductIdOffset)).trim().to_string();
+        let end = root.iter().position(|c| *c == 0).unwrap_or(root.len());
+        let root = PathBuf::from(std::ffi::OsString::from_wide(&root[..end]));
+        // Pendrives baratos não têm número de série: vale o do volume.
+        let serial = Some(text(d.SerialNumberOffset))
+            .filter(|s| !s.is_empty())
+            .or_else(|| file_id(&root).ok().map(|i| format!("volume {:x}", i.volume)));
+        let model = if model.is_empty() { "Disco sem nome".into() } else { model };
+        info.identity = serial.map(|s| Identity::new(&model, &s, root));
     }
     // A "penalidade de busca" é o que separa HD de SSD.
     query.PropertyId = StorageDeviceSeekPenaltyProperty;

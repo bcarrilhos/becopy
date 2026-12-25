@@ -1,5 +1,6 @@
 //! Leitura das origens. Monta a lista do que fazer sem tocar no destino.
 
+use crate::disks::Learning;
 use crate::error::describe;
 use crate::packages::{self, Category};
 use crate::paths::{self, name_key};
@@ -79,6 +80,8 @@ pub struct Plan {
     pub(crate) src_disk: DiskInfo,
     pub(crate) dst_disk: DiskInfo,
     pub(crate) cancelled: bool,
+    /// Discos que o BeCopy não conhecia e testou durante esta leitura.
+    pub tested: Vec<DiskInfo>,
     pub issues: Vec<Issue>,
     /// Itens que não puderam ser lidos.
     pub failed: u64,
@@ -92,28 +95,34 @@ impl Plan {
     pub fn scan(mut options: Options, cancel: &AtomicBool) -> io::Result<Plan> {
         options.verify |= options.move_files; // nunca apagar a origem sem conferir o destino
         options.dest = paths::full(&options.dest)?;
-        let base = paths::nearest(&options.dest);
+        let base = paths::nearest(&options.dest).to_path_buf();
+        let base = base.as_path();
         let dst_disk = platform::disk_info(base);
         let volume = platform::file_id(base).ok().map(|i| i.volume);
         let first = options.sources.first().and_then(|s| paths::full(s).ok());
         let mut plan = Plan {
-            src_disk: first.map_or_else(|| dst_disk.clone(), |s| platform::disk_info(&s)),
+            src_disk: first.as_ref().map_or_else(|| dst_disk.clone(), |s| platform::disk_info(s)),
             dst_disk,
             files: Vec::new(),
             dirs: Vec::new(),
             roots: Vec::new(),
             packages: Vec::new(),
             cancelled: false,
+            tested: Vec::new(),
             issues: Vec::new(),
             failed: 0,
             excluded: 0,
             options,
         };
+        let source = first.as_deref().unwrap_or(base);
+        let learning = Learning::start(&plan.options, &[(&plan.src_disk, source), (&plan.dst_disk, base)]);
         let dest_real = paths::planned(&plan.options.dest);
         let mut used = HashSet::new();
         for source in plan.options.sources.clone() {
             plan.add_root(&source, &dest_real, volume, &mut used, cancel);
         }
+        let wait = plan.worth_waiting();
+        plan.tested = learning.finish(wait, cancel, [&mut plan.src_disk, &mut plan.dst_disk]);
         plan.cancelled = cancel.load(Relaxed);
         Ok(plan)
     }
@@ -142,6 +151,13 @@ impl Plan {
     }
     pub(crate) fn renames(&self, root: usize) -> bool {
         self.options.move_files && self.roots[root].same_volume
+    }
+    /// A cópia é grande o bastante para compensar esperar o fim do teste dos discos?
+    fn worth_waiting(&self) -> bool {
+        const FILES: usize = 2000;
+        const BYTES: u64 = 1 << 30;
+        let copied = || self.files.iter().filter(|f| !self.renames(f.root));
+        copied().count() >= FILES || copied().map(|f| f.size).sum::<u64>() >= BYTES
     }
 
     fn error(&mut self, path: &Path, msg: impl Into<String>) {
@@ -228,7 +244,7 @@ impl Plan {
             queue: Vec<Task>,
             walking: usize,
         }
-        let threads = if self.src_disk.kind == Disk::Hdd { 1 } else { 4 };
+        let threads = if self.src_disk.behavior() == Disk::Hdd { 1 } else { 4 };
         let shared = Mutex::new(Shared { queue: vec![first], walking: 0 });
         let wake = Condvar::new();
         let options = &self.options;

@@ -68,4 +68,8 @@ pub struct Options {
     pub purge: bool,
     /// Fixa o número de threads. `None` ajusta sozinho.
     pub threads: Option<usize>,
+    /// Arquivo com as medidas dos discos (ver `disks::Catalog`). `None` não usa medida nenhuma.
+    pub known_disks: Option<PathBuf>,
+    /// Testa em segundo plano, durante a leitura das origens, os discos que não estão no arquivo.
+    pub test_disks: bool,
 }

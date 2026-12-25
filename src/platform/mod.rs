@@ -11,9 +11,10 @@ pub use unix::*;
 #[cfg(windows)]
 pub use windows::*;
 
-use crate::Disk;
+use crate::{Disk, Speed};
 use std::fs::File;
 use std::io::{self, ErrorKind};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Identifica um arquivo físico: dois caminhos com o mesmo valor levam ao mesmo arquivo.
@@ -28,6 +29,32 @@ pub struct FileId {
 pub struct DiskInfo {
     pub kind: Disk,
     pub device: Option<String>,
+    /// `None` na rede e quando o sistema não informa. Sem isso não dá para reconhecer o disco.
+    pub identity: Option<Identity>,
+    /// Medida do teste de leitura, se o disco já foi testado.
+    pub speed: Option<Speed>,
+}
+impl DiskInfo {
+    fn new(kind: Disk, device: Option<String>) -> DiskInfo {
+        DiskInfo { kind, device, identity: None, speed: None }
+    }
+}
+/// O que permite reconhecer o mesmo disco em outro dia.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// Hash do modelo e do número de série.
+    pub key: String,
+    /// Modelo, para mostrar ao usuário.
+    pub name: String,
+    /// Raiz do volume consultado.
+    pub root: PathBuf,
+}
+impl Identity {
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))] // o Redox ainda não informa
+    fn new(name: &str, serial: &str, root: PathBuf) -> Identity {
+        let key = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(format!("{name}\n{serial}").as_bytes()));
+        Identity { key, name: name.into(), root }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

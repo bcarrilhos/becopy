@@ -12,6 +12,9 @@ pub(crate) struct Buffer {
     layout: Layout,
 }
 
+// SAFETY: a memória pertence só a este valor, então pode mudar de thread junto com ele.
+unsafe impl Send for Buffer {}
+
 impl Buffer {
     /// `None` se faltar memória. `size` é arredondado para cima até um múltiplo de [`PAGE`].
     pub fn new(size: usize) -> Option<Buffer> {

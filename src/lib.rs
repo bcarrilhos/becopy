@@ -14,6 +14,7 @@
 //! 4. A exclusão de pacotes não segue links nem sai da pasta do pacote (`packages::remove_tree`).
 
 mod buffer;
+pub mod disks;
 mod error;
 mod eta;
 mod job;
@@ -22,8 +23,10 @@ pub mod packages;
 mod paths;
 mod plan;
 pub mod platform;
+mod probe;
 mod tuner;
 
 pub use job::{Job, Snapshot};
 pub use options::{Dedup, Disk, Options, Policy, Profile};
 pub use plan::{Issue, Kind, Plan};
+pub use probe::{Speed, measure};

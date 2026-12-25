@@ -11,6 +11,7 @@ Copiador de arquivos multithread em Rust, para Windows, Linux e Redox OS. Ajusta
 - **Copia e move com várias threads**, subindo a quantidade só enquanto a velocidade aumenta e recuando quando CPU ou memória apertam.
 - **Lê tudo antes de começar** e avisa logo se faltar espaço, não no meio da cópia.
 - **Deixa pacotes de fora**: `node_modules`, `.venv`, `__pycache__`, `vendor` e similares. Ao mover, pode excluí-los da origem.
+- **Aprende a velocidade dos discos** com um teste de leitura, e já começa a próxima cópia ajustado a eles.
 - **Limpa pacotes** de uma pasta, mostrando a lista e o tamanho antes.
 - **Vincula arquivos repetidos** por hardlink, comparando o conteúdo.
 - **Confere a cópia** relendo o destino do disco.
@@ -40,6 +41,7 @@ No Windows, o executável ainda não tem assinatura digital, então o SmartScree
 ```
 becopy ORIGEM [ORIGEM...] DESTINO [opções]
 becopy clean PASTA [PASTA...] [--builds] [--confirm]
+becopy disks [PASTA...] [--test] [--forget] [--auto-test=on|off]
 ```
 
 `DESTINO` é a pasta que recebe os itens. Alguns exemplos:
@@ -60,6 +62,21 @@ O código de saída é 0 se deu tudo certo, 1 se houve falhas e 2 se o uso estav
 
 ![Lista de pacotes encontrados](docs/images/clean.png)
 
+### Testar os discos
+
+```bash
+becopy disks                  # discos da máquina e o que já se sabe deles
+becopy disks --test           # testa todos agora
+becopy disks E:\ --test       # só o disco de E:
+becopy disks --auto-test=off  # não testar discos novos sozinho
+```
+
+O teste leva poucos segundos por disco e **só lê** arquivos que já estão nele, sem gravar nada. Precisa achar uns 256 MB em arquivos de 1 MB ou mais. Arquivos que só existem na nuvem ficam de fora, para não serem baixados. Rede não é testada, e no Redox OS o teste ainda não existe.
+
+Ao copiar, um disco desconhecido é testado em segundo plano enquanto as origens são lidas. Uma cópia grande (1 GB ou 2.000 arquivos) espera até 3 segundos pelo resultado. Uma pequena começa na hora, e o teste fica para outra vez. A medida vale por 30 dias.
+
+As medidas ficam em `%LOCALAPPDATA%\becopy\disks.tsv` no Windows e em `~/.local/state/becopy/disks.tsv` no Linux, com o modelo do disco e um hash do número de série.
+
 ## Como as threads são ajustadas
 
 O BeCopy começa pelo número de núcleos e pelo tipo de disco, mede a velocidade a cada segundo e só mantém as threads que ajudam.
@@ -69,6 +86,8 @@ O BeCopy começa pelo número de núcleos e pelo tipo de disco, mede a velocidad
 | Leve | 60% | até 128 MB | núcleos ÷ 4 (mín. 2) | 1 | 2 | 2 |
 | Automático | 88% | até 1 GB | núcleos × 4 (8 a 64) | 2 a 4 | 16 | núcleos × 2 (8 a 32) |
 | Máximo | 97% | até 2 GB | núcleos × 8 (16 a 128) | 3 a 6 | 32 | 64 |
+
+Em um disco já testado, a cópia começa com o número de threads em que ele rende, entre 2 e 16. O teste também corrige o tipo: um SSD externo passa a usar a coluna SSD, e um HD externo, a coluna HD. Como ele mede só a leitura, o ajuste durante a cópia continua valendo.
 
 ## Antes de confiar seus dados
 
@@ -100,6 +119,8 @@ cargo test --release
 | `src/plan.rs` | Lê as origens e monta o plano, sem tocar no destino |
 | `src/job.rs` | Executa o plano com várias threads |
 | `src/tuner.rs` | Decide quantas threads usar |
+| `src/probe.rs` | Mede a velocidade de leitura de um disco |
+| `src/disks.rs` | Guarda as medidas e testa discos novos em segundo plano |
 | `src/eta.rs` | Calcula o tempo que falta |
 | `src/packages.rs` | Reconhece, mede e exclui pastas de pacotes |
 | `src/platform/` | O que muda entre Windows, Linux e Redox OS |

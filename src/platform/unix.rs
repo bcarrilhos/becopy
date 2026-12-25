@@ -82,6 +82,27 @@ pub(crate) fn flush_for_verify(file: &File) -> io::Result<()> {
 pub(crate) fn open_verify(path: &Path) -> io::Result<File> {
     File::open(path)
 }
+/// Abre sem o cache do sistema, para medir o disco de verdade. Falha onde isso não existe. Exige
+/// buffer, posição e tamanho múltiplos do setor.
+pub(crate) fn open_uncached(path: &Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    return OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT | libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+/// O conteúdo está mesmo no disco? Trechos vazios são "lidos" sem tocar nele.
+pub(crate) fn is_local(m: &Metadata) -> bool {
+    !m.is_file() || m.blocks() * 512 >= m.len()
+}
+pub(crate) fn volume_of(m: &Metadata) -> u64 {
+    m.dev()
+}
 /// Leituras posicionais no mesmo descritor já são paralelas.
 pub(crate) fn reopen(_: &File) -> Option<File> {
     None
@@ -194,10 +215,10 @@ pub fn free_space(path: &Path) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 pub fn disk_info(path: &Path) -> DiskInfo {
-    let unknown = DiskInfo { kind: Disk::Ssd, device: None };
+    let unknown = DiskInfo::new(Disk::Ssd, None);
     let Ok(path) = path.canonicalize() else { return unknown };
     let Ok(table) = fs::read_to_string("/proc/self/mountinfo") else { return unknown };
-    let Some((fstype, source)) = find_mount(&table, &path) else { return unknown };
+    let Some((point, fstype, source)) = find_mount(&table, &path) else { return unknown };
     const NETWORK: &[&str] = &[
         "nfs",
         "nfs4",
@@ -212,7 +233,7 @@ pub fn disk_info(path: &Path) -> DiskInfo {
         "fuse.rclone",
     ];
     if NETWORK.contains(&fstype.as_str()) {
-        return DiskInfo { kind: Disk::Net, device: Some(source) };
+        return DiskInfo::new(Disk::Net, Some(source));
     }
     // /dev/mapper/raiz é um link para /dev/dm-0, que é o nome usado em /sys.
     let Some(mut sys) = Path::new(&source)
@@ -236,27 +257,71 @@ pub fn disk_info(path: &Path) -> DiskInfo {
     } else {
         Disk::Ssd
     };
-    DiskInfo { kind, device: Some(name) }
+    let read = |file: &str| {
+        let text = fs::read_to_string(sys.join(file)).ok()?;
+        Some(text.trim().to_string()).filter(|t| !t.is_empty())
+    };
+    let usb_serial = || {
+        // A pasta do aparelho USB é a primeira, subindo, que tem `idVendor`.
+        let device = sys.ancestors().find(|d| d.join("idVendor").exists())?;
+        fs::read_to_string(device.join("serial")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+    let serial = ["device/serial", "device/wwid", "wwid", "serial", "dm/uuid", "md/uuid"]
+        .into_iter()
+        .find_map(read)
+        .or_else(usb_serial)
+        .or_else(|| volume_uuid(&source));
+    let model = read("device/model").unwrap_or_else(|| name.clone());
+    let size = read("size").unwrap_or_default();
+    let identity = serial.map(|s| Identity::new(&model, &format!("{s} {size}"), point.into()));
+    DiskInfo { identity, ..DiskInfo::new(kind, Some(name)) }
 }
-/// Tipo e origem da montagem que contém `path`: a de ponto de montagem mais longo.
+/// UUID do sistema de arquivos, para discos que não informam número de série.
 #[cfg(target_os = "linux")]
-fn find_mount(table: &str, path: &Path) -> Option<(String, String)> {
-    let mut best: Option<(usize, String, String)> = None;
-    for line in table.lines() {
-        let Some((left, right)) = line.split_once(" - ") else { continue };
-        let (Some(point), mut right) = (left.split(' ').nth(4), right.split(' ')) else { continue };
-        let point = point.replace("\\040", " ");
-        let (Some(fstype), Some(source)) = (right.next(), right.next()) else { continue };
-        // `>=`: montagens posteriores no mesmo ponto escondem as anteriores.
-        if path.starts_with(&point) && best.as_ref().is_none_or(|b| point.len() >= b.0) {
-            best = Some((point.len(), fstype.into(), source.into()));
+fn volume_uuid(source: &str) -> Option<String> {
+    let device = Path::new(source).canonicalize().ok()?;
+    fs::read_dir("/dev/disk/by-uuid")
+        .ok()?
+        .flatten()
+        .find(|e| e.path().canonicalize().is_ok_and(|p| p == device))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+}
+/// Pontos de montagem dos discos locais.
+#[cfg(target_os = "linux")]
+pub(crate) fn volumes() -> Vec<PathBuf> {
+    let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mut all: Vec<PathBuf> = Vec::new();
+    for (point, fstype, source) in table.lines().filter_map(parse_mount) {
+        // Imagens montadas (snap, ISO) não são discos.
+        let image = source.starts_with("/dev/loop") || ["squashfs", "erofs", "iso9660"].contains(&&*fstype);
+        let point = PathBuf::from(point);
+        if source.starts_with("/dev/") && !image && point.is_dir() && !all.contains(&point) {
+            all.push(point);
         }
     }
-    best.map(|b| (b.1, b.2))
+    all
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn volumes() -> Vec<PathBuf> {
+    Vec::new()
+}
+/// Ponto de montagem, tipo e origem de uma linha de mountinfo.
+#[cfg(target_os = "linux")]
+fn parse_mount(line: &str) -> Option<(String, String, String)> {
+    let (left, right) = line.split_once(" - ")?;
+    let mut right = right.split(' ');
+    let point = left.split(' ').nth(4)?.replace("\\040", " ");
+    Some((point, right.next()?.into(), right.next()?.into()))
+}
+/// Ponto, tipo e origem da montagem que contém `path`: a de ponto de montagem mais longo.
+#[cfg(target_os = "linux")]
+fn find_mount(table: &str, path: &Path) -> Option<(String, String, String)> {
+    // Em empate, `max_by_key` fica com a última: montagens posteriores escondem as anteriores.
+    table.lines().filter_map(parse_mount).filter(|m| path.starts_with(&m.0)).max_by_key(|m| m.0.len())
 }
 #[cfg(not(target_os = "linux"))]
 pub fn disk_info(_: &Path) -> DiskInfo {
-    DiskInfo { kind: Disk::Ssd, device: None }
+    DiskInfo::new(Disk::Ssd, None)
 }
 
 // ---------------------------------------------------------------- máquina
@@ -321,8 +386,8 @@ mod tests {
         let t = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
                  2 1 0:5 / /mnt/meu\\040disco rw shared:1 - nfs srv:/x rw\n";
         let get = |p: &str| find_mount(t, Path::new(p)).unwrap();
-        assert_eq!(get("/mnt/meu disco/a"), ("nfs".into(), "srv:/x".into()));
-        assert_eq!(get("/mnt/meu"), ("ext4".into(), "/dev/sda1".into()));
+        assert_eq!(get("/mnt/meu disco/a"), ("/mnt/meu disco".into(), "nfs".into(), "srv:/x".into()));
+        assert_eq!(get("/mnt/meu"), ("/".into(), "ext4".into(), "/dev/sda1".into()));
     }
 
     #[test]

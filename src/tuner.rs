@@ -29,7 +29,10 @@ pub(crate) struct Shape {
     pub big_max: usize,
 }
 fn worst(a: &DiskInfo, b: &DiskInfo) -> Disk {
-    [Disk::Hdd, Disk::Usb, Disk::Net].into_iter().find(|k| a.kind == *k || b.kind == *k).unwrap_or(Disk::Ssd)
+    [Disk::Hdd, Disk::Usb, Disk::Net]
+        .into_iter()
+        .find(|k| a.behavior() == *k || b.behavior() == *k)
+        .unwrap_or(Disk::Ssd)
 }
 fn same_device(a: &DiskInfo, b: &DiskInfo) -> bool {
     a.device.is_some() && a.device == b.device
@@ -51,7 +54,7 @@ impl Shape {
             chunk,
             small_max: if hdd { MB } else { chunk } as u64,
             depth: if !hdd { 8 } else { 2 - usize::from(same) },
-            big_max: if hdd { 1 } else { 2 + 6 * usize::from(dst.kind != Disk::Usb) },
+            big_max: if hdd { 1 } else { 2 + 6 * usize::from(dst.behavior() != Disk::Usb) },
         }
     }
 }
@@ -63,8 +66,8 @@ pub(crate) fn limit(p: Profile, src: &DiskInfo, dst: &DiskInfo, chunk: usize, bu
     let threads = match worst(src, dst) {
         Disk::Hdd if same_device(src, dst) => pick(p, [1, 2, 3]),
         Disk::Hdd => pick(p, [1, 4, 6]),
-        // Um SSD externo aguenta bem mais do que um pendrive, e o sistema não diz qual é. O teto é
-        // alto, a cópia começa com poucas (ver `initial`) e o ajuste só sobe se render.
+        // SSD externo já testado conta como SSD (ver `behavior`). Sem teste, não dá para saber se é
+        // um pendrive: o teto é alto, a cópia começa com poucas e o ajuste só sobe se render.
         Disk::Usb => pick(p, [2, 16, 32]),
         Disk::Net => pick(p, [2, (c * 2).clamp(8, 32), 64]),
         Disk::Ssd => pick(p, [(c / 4).max(2), (c * 4).clamp(8, 64), (c * 8).clamp(16, 128)]),
@@ -76,8 +79,11 @@ pub(crate) fn limit(p: Profile, src: &DiskInfo, dst: &DiskInfo, chunk: usize, bu
     ((budget / chunk as u64) as usize).clamp(1, threads.min(MAX_THREADS))
 }
 pub(crate) fn initial(limit: usize, src: &DiskInfo, dst: &DiskInfo) -> usize {
-    let start = if worst(src, dst) == Disk::Usb { 4 } else { cores().clamp(2, 8) };
-    start.min(limit)
+    let guess = if worst(src, dst) == Disk::Usb { 4 } else { cores().clamp(2, 8) };
+    // Com medida, começa onde o disco mais limitado rende. O teste é só de leitura e a gravação
+    // pode render menos, então não passa de 16: daí em diante, o ajuste decide.
+    let measured = [src, dst].into_iter().filter_map(|d| d.speed).map(|s| s.threads.clamp(2, 16)).min();
+    measured.unwrap_or(guess).min(limit)
 }
 
 /// O que o ajuste está testando.
@@ -213,6 +219,7 @@ impl Tuner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Speed;
 
     /// Simula um disco cuja velocidade para de crescer em `knee` threads.
     fn settle(knee: usize, cap: usize) -> usize {
@@ -242,9 +249,28 @@ mod tests {
         assert_eq!(Tuner::new().step(16, 64, Profile::Auto, 1e9, 0.0, low), 12);
     }
 
+    fn disk(kind: Disk, device: &str, threads: Option<usize>) -> DiskInfo {
+        let speed =
+            threads.map(|threads| Speed { sequential: 1 << 28, reads: 50_000, latency: 100, threads });
+        DiskInfo { kind, device: Some(device.into()), identity: None, speed }
+    }
+
+    #[test]
+    fn known_disks_start_where_they_perform() {
+        let ssd = disk(Disk::Ssd, "a", Some(32));
+        assert_eq!(initial(64, &ssd, &disk(Disk::Usb, "b", Some(16))), 16);
+        assert_eq!(initial(64, &ssd, &disk(Disk::Usb, "b", Some(1))), 2);
+        assert_eq!(initial(64, &disk(Disk::Ssd, "a", None), &disk(Disk::Usb, "b", None)), 4);
+        assert_eq!(initial(3, &ssd, &ssd), 3);
+        // O SSD externo já testado ganha o teto de SSD, não o de USB.
+        let max = |usb: &DiskInfo| limit(Profile::Max, &ssd, usb, 4096, 0);
+        assert!(max(&disk(Disk::Usb, "b", None)) <= 32);
+        assert_eq!(max(&disk(Disk::Usb, "b", Some(16))), max(&disk(Disk::Ssd, "b", Some(16))));
+    }
+
     #[test]
     fn limit_per_disk() {
-        let d = |kind, n: &str| DiskInfo { kind, device: Some(n.into()) };
+        let d = |kind, n: &str| disk(kind, n, None);
         let hdd = limit(Profile::Auto, &d(Disk::Hdd, "a"), &d(Disk::Hdd, "a"), 1 << 20, 0);
         assert!(hdd <= 2);
         assert!(limit(Profile::Light, &d(Disk::Net, "a"), &d(Disk::Ssd, "b"), 1 << 20, 0) <= 2);

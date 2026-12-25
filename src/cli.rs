@@ -1,6 +1,6 @@
 //! Opções da linha de comando e formatação dos textos.
 
-use becopy::{Dedup, Disk, Options, Policy, Profile, Snapshot};
+use becopy::{Dedup, Disk, Options, Policy, Profile, Snapshot, Speed};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -10,6 +10,7 @@ BeCopy: copia e move arquivos com várias threads
 Uso:
   becopy ORIGEM [ORIGEM...] DESTINO [opções]
   becopy clean PASTA [PASTA...] [--builds] [--confirm]
+  becopy disks [PASTA...] [--test] [--forget] [--auto-test=on|off]
 
 DESTINO é a pasta que recebe os itens. Ela é criada se não existir.
 
@@ -39,6 +40,12 @@ Opções:
 becopy clean lista as pastas de pacotes e o tamanho de cada uma. Só exclui com
 --confirm. Com --builds, inclui as saídas de compilação.
 
+becopy disks mostra os discos da máquina e a velocidade dos que já conhece. Com
+uma PASTA, mostra só o disco dela.
+  --test                testa agora; só lê arquivos, não grava nada nos discos
+  --forget              esquece as medidas guardadas
+  --auto-test=on|off    testar discos novos em segundo plano ao copiar (padrão: on)
+
 Código de saída: 0 deu tudo certo, 1 houve falhas, 2 uso incorreto
 ";
 
@@ -48,6 +55,7 @@ pub enum Command {
     Version,
     Copy(Copy),
     Clean(Clean),
+    Disks(Disks),
 }
 #[derive(Debug, Default)]
 pub struct Copy {
@@ -62,9 +70,20 @@ pub struct Clean {
     pub confirmed: bool,
 }
 
+#[derive(Debug, Default)]
+pub struct Disks {
+    /// Vazio = todos os discos da máquina.
+    pub paths: Vec<PathBuf>,
+    pub test: bool,
+    pub forget: bool,
+    pub auto_test: Option<bool>,
+}
+
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.peekable();
     let cleaning = args.next_if(|a| a == "clean").is_some();
+    let about_disks = !cleaning && args.next_if(|a| a == "disks").is_some();
+    let mut disks = Disks::default();
     let mut paths: Vec<PathBuf> = Vec::new();
     let (mut copy, mut clean) = (Copy::default(), Clean::default());
     let mut only_paths = false;
@@ -85,9 +104,14 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
             ("--help" | "-h", None) => return Ok(Command::Help),
             ("--version" | "-V", None) => return Ok(Command::Version),
             ("--builds", None) if cleaning => clean.builds = true,
-            ("--skip-builds", None) if !cleaning => o.skip_builds = true,
+            ("--skip-builds", None) if !cleaning && !about_disks => o.skip_builds = true,
             ("--confirm", None) if cleaning => clean.confirmed = true,
             _ if cleaning => return Err(invalid()),
+            ("--test", None) if about_disks => disks.test = true,
+            ("--forget", None) if about_disks => disks.forget = true,
+            ("--auto-test", Some("on")) if about_disks => disks.auto_test = Some(true),
+            ("--auto-test", Some("off")) if about_disks => disks.auto_test = Some(false),
+            _ if about_disks => return Err(invalid()),
             ("--move", None) => o.move_files = true,
             ("--verify", None) => o.verify = true,
             ("--skip-packages", None) => o.skip_packages = true,
@@ -134,6 +158,10 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         }
         clean.roots = paths;
         return Ok(Command::Clean(clean));
+    }
+    if about_disks {
+        disks.paths = paths;
+        return Ok(Command::Disks(disks));
     }
     let o = &mut copy.options;
     if o.purge && !(o.move_files && (o.skip_packages || o.skip_builds)) {
@@ -199,6 +227,18 @@ fn rough(seconds: f64) -> String {
         }
     }
 }
+/// Há quanto tempo, em dias.
+pub fn age(t: std::time::SystemTime) -> String {
+    match t.elapsed().map_or(0, |d| d.as_secs() / 86_400) {
+        0 => "hoje".into(),
+        n => format!("há {}", plural(n, "dia", "dias")),
+    }
+}
+pub fn speed(s: &Speed) -> String {
+    let threads = plural(s.threads as u64, "thread", "threads");
+    let reads = plural(s.reads, "leitura pequena", "leituras pequenas");
+    format!("{}/s em sequência, {reads} por segundo, rende até {threads}", bytes(s.sequential))
+}
 pub fn disk(d: Disk) -> &'static str {
     match d {
         Disk::Ssd => "SSD",
@@ -260,6 +300,10 @@ mod tests {
             &["clean"],
             &["clean", "a", "--move"],
             &["a", ""],
+            &["disks", "--move"],
+            &["disks", "--skip-builds"],
+            &["disks", "--auto-test=x"],
+            &["a", "b", "--test"],
         ] {
             assert!(run(args).is_err(), "{args:?}");
         }
@@ -269,6 +313,14 @@ mod tests {
     fn double_dash_ends_options() {
         let Ok(Command::Copy(c)) = run(&["--", "--move", "b"]) else { panic!() };
         assert!(c.options.sources == [PathBuf::from("--move")] && !c.options.move_files);
+    }
+
+    #[test]
+    fn disks_options() {
+        let Ok(Command::Disks(d)) = run(&["disks", "e", "--test", "--auto-test=off"]) else { panic!() };
+        assert!(d.paths == [PathBuf::from("e")] && d.test && !d.forget && d.auto_test == Some(false));
+        let Ok(Command::Disks(d)) = run(&["disks"]) else { panic!() };
+        assert!(d.paths.is_empty() && !d.test && d.auto_test.is_none());
     }
 
     #[test]
