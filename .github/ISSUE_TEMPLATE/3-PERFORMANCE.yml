@@ -1,0 +1,71 @@
+name: Desempenho
+description: Uma cópia lenta ou uma medição contra outro programa.
+title: "[Desempenho] "
+body:
+  - type: textarea
+    id: result
+    attributes:
+      label: Quanto tempo levou?
+      description: Se comparou com outro programa, informe o tempo de cada um e quantas vezes repetiu.
+      placeholder: |
+        BeCopy: 42 s
+        Robocopy: 58 s
+        3 repetições de cada
+    validations:
+      required: true
+  - type: input
+    id: files
+    attributes:
+      label: O que foi copiado?
+      description: Quantidade aproximada de arquivos e tamanho total.
+      placeholder: "Ex.: 120 mil arquivos pequenos, 8 GB"
+    validations:
+      required: true
+  - type: input
+    id: disks
+    attributes:
+      label: Discos de origem e destino
+      description: HD, SSD, USB ou rede, com o sistema de arquivos se souber.
+      placeholder: "Ex.: de SSD NVMe NTFS para HD USB exFAT"
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Perfil usado
+      options:
+        - Automático
+        - Leve
+        - Máximo
+        - Não sei
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Sistema
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - Redox OS
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Processador e memória
+      placeholder: "Ex.: Ryzen 5 5600, 16 GB"
+  - type: input
+    id: version
+    attributes:
+      label: Versão do BeCopy
+      description: Se você compilou o código, informe o commit.
+      placeholder: "Ex.: 0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Outros detalhes
+      description: Comandos usados, antivírus ativo, outros programas abertos.
