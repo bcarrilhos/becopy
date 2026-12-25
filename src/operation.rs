@@ -3,6 +3,8 @@
 //! A leitura, as perguntas e a cópia correm em uma thread própria. A interface só consulta
 //! [`Operation::status`] de tempos em tempos e responde quando a etapa é uma pergunta.
 
+use crate::net::Source;
+use crate::net::download::{self, Download};
 use crate::packages::{self, Package};
 use crate::plan::Found;
 use crate::text::{bytes, plural};
@@ -67,6 +69,9 @@ pub enum Request {
         /// Pergunta antes de deixar pacotes de fora.
         ask_packages: bool,
     },
+    /// Copia de outro computador. As origens ficam em `from`; `options.sources` não é usada, nem o
+    /// que só faz sentido entre pastas daqui: mover e vincular repetidos.
+    Fetch { from: Source, options: Options, ask_packages: bool },
     /// Localiza as pastas de pacotes e exclui depois da confirmação.
     Clean { roots: Vec<PathBuf>, builds: bool },
 }
@@ -79,6 +84,34 @@ impl Request {
     }
 }
 
+/// A cópia em andamento: entre pastas daqui ou vinda de outro computador.
+enum Copier {
+    Local(Job),
+    Remote(Download),
+}
+/// Chama o mesmo método no motor que estiver em uso.
+macro_rules! each {
+    ($copier:expr, $c:ident => $call:expr) => {
+        match $copier {
+            Copier::Local($c) => $call,
+            Copier::Remote($c) => $call,
+        }
+    };
+}
+impl Copier {
+    fn retry_plan(&self) -> Option<Ready> {
+        match self {
+            Copier::Local(j) => j.retry_plan().map(Ready::Local),
+            Copier::Remote(d) => d.retry_plan().map(Ready::Remote),
+        }
+    }
+}
+/// Um plano pronto para executar.
+enum Ready {
+    Local(Plan),
+    Remote(download::Plan),
+}
+
 enum Answer {
     Packages(PackageChoice),
     Policy(Policy),
@@ -88,7 +121,7 @@ enum Answer {
 struct State {
     status: Status,
     answer: Option<Answer>,
-    job: Option<Arc<Job>>,
+    job: Option<Arc<Copier>>,
     /// Relatório até o começo da cópia. Depois, quem tem o relatório é `job`.
     issues: Vec<Issue>,
     profile: Profile,
@@ -111,7 +144,7 @@ pub struct Operation {
 impl Operation {
     pub fn start(request: Request) -> Operation {
         let profile = match &request {
-            Request::Copy { options, .. } => options.profile,
+            Request::Copy { options, .. } | Request::Fetch { options, .. } => options.profile,
             Request::Clean { .. } => Profile::default(),
         };
         let shared = Arc::new(Shared {
@@ -126,6 +159,7 @@ impl Operation {
         let request = o.request.clone();
         o.spawn(move |s| match request {
             Request::Copy { options, ask_packages } => s.copy(options, ask_packages),
+            Request::Fetch { from, options, ask_packages } => s.fetch(from, options, ask_packages),
             Request::Clean { roots, builds } => s.clean(&roots, builds),
         });
         o
@@ -157,7 +191,7 @@ impl Operation {
             let s = self.shared.lock();
             (s.job.clone(), s.issues.clone())
         };
-        let mut all = job.map_or(own, |j| j.issues());
+        let mut all = job.map_or(own, |j| each!(&*j, j => j.issues()));
         all.drain(..from.min(all.len()));
         all
     }
@@ -171,7 +205,7 @@ impl Operation {
     pub fn pause(&self, on: bool) {
         let job = self.shared.lock().job.clone();
         match job {
-            Some(j) => j.pause(on),
+            Some(j) => each!(&*j, j => j.pause(on)),
             None if !on => self.shared.answer(Stage::Copying, Answer::Continue),
             None => {}
         }
@@ -184,7 +218,7 @@ impl Operation {
         let s = self.shared.lock();
         self.shared.cancel.store(true, Relaxed);
         if let Some(j) = &s.job {
-            j.cancel();
+            each!(&**j, j => j.cancel());
         }
         self.shared.answered.notify_all();
     }
@@ -192,12 +226,12 @@ impl Operation {
         let mut s = self.shared.lock();
         s.profile = profile;
         if let Some(j) = &s.job {
-            j.set_profile(profile);
+            each!(&**j, j => j.set_profile(profile));
         }
     }
     /// Há arquivos que falharam e podem ser tentados de novo?
     pub fn can_retry(&self) -> bool {
-        self.finished() && self.shared.lock().job.as_ref().is_some_and(|j| j.can_retry())
+        self.finished() && self.shared.lock().job.as_ref().is_some_and(|j| each!(&**j, j => j.can_retry()))
     }
     /// Tenta de novo só o que falhou. `false` se não há o que tentar.
     pub fn retry(&mut self) -> bool {
@@ -275,8 +309,7 @@ impl Shared {
         status.issue_count = issues;
         status.copy.cancelled = self.cancelled();
         if let Some(j) = job {
-            status.copy = j.snapshot();
-            status.history = j.history();
+            (status.copy, status.history) = each!(&*j, j => (j.snapshot(), j.history()));
             if status.stage == Stage::Copying && status.copy.purging {
                 status.stage = Stage::Purging;
             }
@@ -296,12 +329,7 @@ impl Shared {
         let Some(mut plan) = self.scan(options) else { return };
         if ask_packages && plan.packages().next().is_some() {
             let summary = self.summarize(&plan);
-            let total = plan.byte_count() + summary.bytes;
-            let answer = self.ask(|s| {
-                s.stage = Stage::AskPackages;
-                s.packages = summary;
-                s.copy.bytes_total = total;
-            });
+            let answer = self.ask_packages(summary, plan.byte_count());
             match answer {
                 Some(Answer::Packages(PackageChoice::Include)) => {
                     let everything =
@@ -313,36 +341,93 @@ impl Shared {
                 _ => return,
             }
         }
-        let conflicts = plan.conflict_count() as u64;
-        if conflicts > 0 {
-            let files = plan.file_count() as u64;
-            let answer = self.ask(|s| {
-                s.stage = Stage::AskConflicts;
-                s.conflicts = conflicts;
-                s.copy.files_total = files;
-            });
-            let Some(Answer::Policy(p)) = answer else { return };
+        let (files, size) = (plan.file_count() as u64, plan.byte_count());
+        let Some(policy) = self.ask_conflicts(plan.conflict_count() as u64, files) else { return };
+        if let Some(p) = policy {
             plan.set_policy(p);
         }
-        if let Some(n) = plan.missing_space() {
-            let notice = format!("Faltam {} no destino. Libere espaço ou continue assim mesmo.", bytes(n));
-            let (files, size) = (plan.file_count() as u64, plan.byte_count());
-            let answer = self.ask(|s| {
-                s.stage = Stage::Copying;
-                s.copy = Snapshot {
-                    files_total: files,
-                    bytes_total: size,
-                    work_total: size,
-                    paused: true,
-                    notice: Some(notice),
-                    ..Default::default()
-                };
-            });
-            if answer.is_none() {
-                return;
+        if self.ask_space(plan.missing_space(), files, size) {
+            self.execute(Ready::Local(plan));
+        }
+    }
+    /// As mesmas etapas de [`Shared::copy`], com as origens em outro computador.
+    fn fetch(&self, from: Source, options: Options, ask_packages: bool) {
+        let Some(mut plan) = self.scan_remote(&from, options) else { return };
+        if ask_packages && !plan.packages.is_empty() {
+            let answer = self.ask_packages(summary(&plan.packages), plan.byte_count());
+            match answer {
+                Some(Answer::Packages(PackageChoice::Include)) => {
+                    let everything =
+                        Options { skip_packages: false, skip_builds: false, ..plan.options.clone() };
+                    let Some(p) = self.scan_remote(&from, everything) else { return };
+                    plan = p;
+                }
+                Some(Answer::Packages(_)) => {}
+                _ => return,
             }
         }
-        self.execute(plan);
+        let (files, size) = (plan.file_count(), plan.byte_count());
+        let Some(policy) = self.ask_conflicts(plan.conflict_count(), files) else { return };
+        if let Some(p) = policy {
+            plan.options.policy = p;
+        }
+        if self.ask_space(plan.missing_space(), files, size) {
+            self.execute(Ready::Remote(plan));
+        }
+    }
+    fn scan_remote(&self, from: &Source, options: Options) -> Option<download::Plan> {
+        let found = self.start_reading();
+        let plan = download::Plan::scan(from.clone(), options, &self.cancel, &found)
+            .map_err(|e| self.error(from.remote.host.name.clone().into(), e))
+            .ok()?;
+        let mut s = self.lock();
+        s.status.disks = Some((Disk::Net, plan.dst_disk));
+        s.issues = plan.issues.clone();
+        drop(s);
+        (!self.cancelled()).then_some(plan)
+    }
+
+    // ------------------------------------------------------------ perguntas
+
+    /// `rest` = bytes do que vai ser copiado de qualquer jeito.
+    fn ask_packages(&self, found: PackageSummary, rest: u64) -> Option<Answer> {
+        self.ask(|s| {
+            s.stage = Stage::AskPackages;
+            s.copy.bytes_total = rest + found.bytes;
+            s.packages = found;
+        })
+    }
+    /// O que fazer com os que já existem. `Some(None)` = não há nenhum. `None` = cancelada.
+    fn ask_conflicts(&self, conflicts: u64, files: u64) -> Option<Option<Policy>> {
+        if conflicts == 0 {
+            return Some(None);
+        }
+        let answer = self.ask(|s| {
+            s.stage = Stage::AskConflicts;
+            s.conflicts = conflicts;
+            s.copy.files_total = files;
+        });
+        match answer {
+            Some(Answer::Policy(p)) => Some(Some(p)),
+            _ => None,
+        }
+    }
+    /// Avisa se faltar espaço. `false` = cancelada.
+    fn ask_space(&self, missing: Option<u64>, files: u64, size: u64) -> bool {
+        let Some(n) = missing else { return true };
+        let notice = format!("Faltam {} no destino. Libere espaço ou continue assim mesmo.", bytes(n));
+        let answer = self.ask(|s| {
+            s.stage = Stage::Copying;
+            s.copy = Snapshot {
+                files_total: files,
+                bytes_total: size,
+                work_total: size,
+                paused: true,
+                notice: Some(notice),
+                ..Default::default()
+            };
+        });
+        answer.is_some()
     }
     /// Lê as origens. `None` se foi cancelada ou se o destino é inválido.
     fn scan(&self, options: Options) -> Option<Plan> {
@@ -365,20 +450,23 @@ impl Shared {
         summary(&measured.collect::<Vec<_>>())
     }
     /// Executa o plano até o fim. Também usada na nova tentativa.
-    fn execute(&self, plan: Plan) {
+    fn execute(&self, plan: Ready) {
         {
             let mut s = self.lock();
             if self.cancelled() {
                 return;
             }
-            let job = Job::start(plan);
-            job.set_profile(s.profile);
+            let job = match plan {
+                Ready::Local(p) => Copier::Local(Job::start(p)),
+                Ready::Remote(p) => Copier::Remote(Download::start(p)),
+            };
+            each!(&job, j => j.set_profile(s.profile));
             s.job = Some(Arc::new(job));
             s.status.stage = Stage::Copying;
         }
         let job = self.lock().job.clone();
         if let Some(j) = job {
-            j.wait();
+            each!(&*j, j => j.wait());
         }
     }
 
