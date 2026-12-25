@@ -50,8 +50,8 @@ pub struct FileList {
     rows: Vec<Row>,
     /// Pasta de onde veio cada item escolhido, para mostrar só o caminho a partir dela.
     bases: Vec<PathBuf>,
-    /// Último arquivo que começou.
-    latest: AtomicUsize,
+    /// Um arquivo em andamento. Só troca quando ele termina.
+    current: AtomicUsize,
 }
 impl FileList {
     pub(crate) fn new(plan: &Plan) -> FileList {
@@ -65,7 +65,7 @@ impl FileList {
         FileList {
             rows: plan.files.iter().map(row).collect(),
             bases: plan.roots.iter().map(|r| r.src.parent().unwrap_or(&r.src).to_path_buf()).collect(),
-            latest: AtomicUsize::new(0),
+            current: AtomicUsize::new(0),
         }
     }
     pub fn len(&self) -> usize {
@@ -92,9 +92,9 @@ impl FileList {
     pub fn unwanted(&self, i: usize) -> bool {
         self.rows[i].unwanted.load(Relaxed)
     }
-    /// Posição do último arquivo que começou, para a lista acompanhar a cópia.
-    pub fn latest(&self) -> usize {
-        self.latest.load(Relaxed)
+    /// Posição de um arquivo em andamento, para a lista acompanhar a cópia.
+    pub fn current(&self) -> usize {
+        self.current.load(Relaxed)
     }
     /// Quantidade e bytes dos arquivos que continuam na lista.
     pub fn wanted(&self) -> (u64, u64) {
@@ -110,7 +110,13 @@ impl FileList {
     pub(crate) fn set(&self, i: usize, state: FileState) {
         self.rows[i].state.store(state as u8, Relaxed);
         if state == FileState::Copying {
-            self.latest.store(i, Relaxed);
+            self.follow(i);
+        }
+    }
+    /// O arquivo está em andamento. Passa a ser o atual, se o atual já parou.
+    pub(crate) fn follow(&self, i: usize) {
+        if !matches!(self.state(self.current()), FileState::Copying | FileState::Verifying) {
+            self.current.store(i, Relaxed);
         }
     }
 }

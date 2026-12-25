@@ -1209,6 +1209,7 @@ impl Inner {
     }
 
     fn do_chunk(&self, b: &Arc<Big>, i: u64, buf: &mut Buffer) {
+        self.files.follow(b.item.file.id);
         let result = self.run_chunk(b, i, buf);
         self.end_chunk(b, i, result);
     }
