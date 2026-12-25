@@ -6,6 +6,8 @@
 //! 2. Quem chama olha o plano (conflitos, pacotes, espaço) e decide se segue.
 //! 3. [`Job::start`] executa o plano em threads próprias e publica [`Snapshot`].
 //!
+//! [`net`] traz arquivos de outro computador com BeCopy, com plano e execução próprios.
+//!
 //! [`operation::Operation`] junta os três passos e faz as perguntas do meio. É o que a janela usa.
 //!
 //! Regras que o código não pode quebrar:
@@ -31,6 +33,7 @@ mod files;
 mod group;
 pub mod history;
 mod job;
+pub mod net;
 pub mod operation;
 mod options;
 pub mod packages;

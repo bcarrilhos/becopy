@@ -1,10 +1,12 @@
-//! Janela principal: Nova cópia, Limpar pacotes, Ferramentas, Opções e Menu da bandeja.
+//! Janela principal: Nova cópia, Histórico, Rede, Limpar pacotes, Ferramentas, Opções e Menu da
+//! bandeja.
 
 use crate::app::{self, app};
 use crate::controls::{Buttons, Look};
 use crate::dialogs;
 use crate::frame::{self, BAR, Frame};
 use crate::list::{Column, Content, Event, List};
+use crate::network_page::{NetworkPage, SHARE};
 use crate::theme::*;
 use crate::tray::{FAVORITES_MAX, Menu};
 use crate::win::{self, Child, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -32,10 +34,14 @@ pub const PAGE_CLEAN: u16 = 101;
 pub const PAGE_OPTIONS: u16 = 102;
 pub const PAGE_TRAY: u16 = 103;
 const PAGE_HISTORY: u16 = 240;
+const PAGE_NETWORK: u16 = 421;
+/// Botão das Opções que abre a página Rede em Compartilhar.
+const NETWORK_SETUP: u16 = 422;
 const PAGE_TOOLS: u16 = 142;
-const PAGES: [(u16, &str); 6] = [
+const PAGES: [(u16, &str); 7] = [
     (PAGE_COPY, "Nova cópia"),
     (PAGE_HISTORY, "Histórico"),
+    (PAGE_NETWORK, "Rede"),
     (PAGE_CLEAN, "Limpar pacotes"),
     (PAGE_TOOLS, "Ferramentas"),
     (PAGE_OPTIONS, "Opções"),
@@ -172,6 +178,7 @@ pub struct MainWindow {
     pub hwnd: Cell<HWND>,
     frame: Frame,
     pub buttons: Buttons,
+    pub network: NetworkPage,
     dest: Cell<HWND>,
     exclude: Cell<HWND>,
     /// Comando do fim da cópia.
@@ -199,6 +206,7 @@ impl MainWindow {
             hwnd: Cell::new(null_mut()),
             frame: Frame::resizable(),
             buttons: Buttons::default(),
+            network: NetworkPage::new(),
             dest: Cell::new(null_mut()),
             exclude: Cell::new(null_mut()),
             after: Cell::new(null_mut()),
@@ -316,11 +324,13 @@ impl MainWindow {
         switch(KEEP_HISTORY, "Guardar o histórico das cópias");
         switch(AUTO_START, "Iniciar com o Windows");
         group(STARTUP, ["Na bandeja", "Minimizado", "A janela"]);
+        add(NETWORK_SETUP, "Configurar…", Look::Normal, BACK);
         switch(EXPLORER_MENU, "Itens no botão direito do Explorer");
         add(RESET, "Restaurar o padrão", Look::Normal, BACK);
         for (id, text) in (TRAY_FIRST..).zip(TRAY_ITEMS) {
             add(id, text, Look::Check, BACK);
         }
+        self.network.create(hwnd);
         app::hide_focus(hwnd);
         // SAFETY: sem ponteiros.
         unsafe { DragAcceptFiles(hwnd, 1) };
@@ -347,6 +357,9 @@ impl MainWindow {
         self.scroll.set(0);
         if page == PAGE_OPTIONS {
             self.list_disks();
+        }
+        if page == PAGE_NETWORK {
+            self.network.opened(false);
         }
     }
     /// Acrescenta itens a "Nova cópia", sem repetir.
@@ -623,6 +636,7 @@ impl MainWindow {
                 "Só neste computador: data, itens escolhidos, destino e resultado",
                 &[KEEP_HISTORY],
             ),
+            row("Rede local", &self.network.summary(), &[NETWORK_SETUP]),
             row("Iniciar com o Windows", "Fica pronto na bandeja desde o login", &[AUTO_START]),
             row(
                 "Ao iniciar com o Windows, abrir",
@@ -713,6 +727,8 @@ impl MainWindow {
         let bw = b.get(FORGET_ALL).width();
         b.place(FORGET_ALL, right - bw, h - s(56), bw, button, on);
 
+        self.network.layout(page == PAGE_NETWORK, rect(side, bar, w, h));
+
         // Ferramentas
         let mut top = bar + s(60);
         for (_, _, ids) in TOOLS {
@@ -797,6 +813,7 @@ impl MainWindow {
                     c.text("As cópias que terminarem aparecem aqui", area, Font::Text, MUTED, CENTER);
                 }
             }
+            PAGE_NETWORK => self.network.paint(c, rect(side, top, r.right, r.bottom)),
             PAGE_CLEAN => {
                 let help = "Escolha uma pasta para localizar node_modules, .venv, __pycache__, vendor e \
                             similares dentro dela. Você vê a lista e o tamanho antes de confirmar a exclusão.";
@@ -953,7 +970,7 @@ impl MainWindow {
             }
             WM_DRAWITEM => {
                 use_dpi(h);
-                if self.buttons.draw(l) {
+                if self.buttons.draw(l) || self.network.draw(l) {
                     return 1;
                 }
             }
@@ -961,6 +978,14 @@ impl MainWindow {
             WM_NOTIFY => return self.notified(l),
             WM_COMMAND => {
                 let (id, event) = (w as u16, (w >> 16) as u32);
+                // Enter chega aqui como um clique em IDOK.
+                if u32::from(id) == IDOK as u32 && self.page.get() == PAGE_NETWORK {
+                    self.network.enter_pressed();
+                    return 0;
+                }
+                if self.network.command(w) {
+                    return 0;
+                }
                 if event == EN_CHANGE && !self.hwnd.get().is_null() {
                     match id {
                         DEST => self.sync(),
@@ -1007,6 +1032,7 @@ impl MainWindow {
                     delete_font(old);
                 }
                 [&self.source_list, &self.history_list].iter().filter_map(|l| l.get()).for_each(List::scale);
+                self.network.scale();
                 self.layout();
                 return 0;
             }
@@ -1025,6 +1051,9 @@ impl MainWindow {
     }
     /// Avisos das listas de itens e do histórico.
     fn notified(&self, l: LPARAM) -> LRESULT {
+        if let Some(answer) = self.network.notify(l) {
+            return answer;
+        }
         let source = |row: usize, _| {
             let all = self.sources.borrow();
             (all.get(row).map_or(String::new(), |p| p.display().to_string()), INK)
@@ -1074,6 +1103,10 @@ impl MainWindow {
             _ if PAGES.iter().any(|p| p.0 == id) => {
                 self.set_page(id);
                 self.layout();
+            }
+            NETWORK_SETUP => {
+                self.set_page(PAGE_NETWORK);
+                self.network.command(SHARE.into());
             }
             CLEAN_PICK => {
                 let roots = dialogs::browse(h, true, true);
@@ -1208,6 +1241,7 @@ impl MainWindow {
             win::set_text(self.exclude.get(), "");
             win::set_text(self.after.get(), "");
             win::set_runs_at_startup(false);
+            self.network.reset();
             self.set_auto_test(true);
         }
     }
@@ -1239,6 +1273,10 @@ fn record_cell(r: &Record, column: usize) -> Content {
             let text = match r.action {
                 Action::Copy => format!("Copiou {what} para {dest}"),
                 Action::Move => format!("Moveu {what} para {dest}"),
+                Action::Fetch => {
+                    let from = r.sources.first().and_then(|p| p.iter().next()).unwrap_or_default();
+                    format!("Copiou {what} de {} para {dest}", from.display())
+                }
                 Action::Clean => format!("Limpou pacotes de {what}"),
             };
             (text, INK)

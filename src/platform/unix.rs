@@ -525,3 +525,25 @@ mod tests {
         assert!(free_space(Path::new("/")).unwrap() > 0);
     }
 }
+
+/// Lê uma linha do teclado sem mostrar o que é digitado. Fora de um terminal, só lê a linha.
+pub fn read_hidden_line() -> io::Result<String> {
+    // SAFETY: a estrutura só tem inteiros e é preenchida antes do uso; o descritor 0 é a entrada.
+    let old = unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        (libc::tcgetattr(0, &mut t) == 0).then_some(t)
+    };
+    if let Some(t) = &old {
+        let mut quiet = *t;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: estrutura válida, lida logo acima.
+        unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &quiet) };
+    }
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line);
+    if let Some(t) = &old {
+        // SAFETY: devolve o que estava antes.
+        unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, t) };
+    }
+    read.map(|_| line.trim_end_matches(['\r', '\n']).into())
+}

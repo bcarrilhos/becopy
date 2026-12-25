@@ -13,6 +13,10 @@ Uso:
   becopy ORIGEM [ORIGEM...] DESTINO [opções]
   becopy clean PASTA [PASTA...] [--builds] [--confirm]
   becopy disks [PASTA...] [--test] [--forget] [--auto-test=on|off]
+  becopy network                          computadores com BeCopy na rede
+  becopy network list NOME.becopy[/PASTA]
+  becopy network get NOME.becopy/ITEM [NOME.becopy/ITEM...] DESTINO [opções]
+  becopy network serve PASTA [PASTA...] [--password] [--hidden]
   becopy checksum ITEM [ITEM...] [--algorithm=NOME] [--output=ARQUIVO]
   becopy check ARQUIVO [ARQUIVO...]
   becopy erase ITEM [ITEM...] [--passes=N] [--confirm]
@@ -63,6 +67,13 @@ uma PASTA, mostra só o disco dela.
   --forget              esquece as medidas guardadas
   --auto-test=on|off    testar discos novos em segundo plano ao copiar (padrão: on)
 
+becopy network copia de outros computadores na rede local. No lugar do nome, aceita
+o endereço IP. A senha vem de BECOPY_PASSWORD ou é perguntada.
+  get                   aceita as opções acima, menos --move e --duplicates
+  serve                 compartilha as pastas, só para leitura, até o Ctrl+C
+    --password          exige uma senha; sem ela, qualquer um na rede pode copiar
+    --hidden            não aparece na lista; só entra quem souber o endereço
+
 becopy checksum grava os hashes ao lado do primeiro ITEM, no formato do sha256sum.
 --algorithm aceita md5, sha1, sha256 (padrão) e sha512. becopy check confere os
 arquivos listados, gerados aqui ou por outro programa.
@@ -82,9 +93,24 @@ pub enum Command {
     Copy(Copy),
     Clean(Clean),
     Disks(Disks),
+    Network(Network),
     Checksum(Checksum),
     Check(Vec<PathBuf>),
     Erase(Erase),
+}
+#[derive(Debug)]
+pub enum Network {
+    Search,
+    List(String),
+    /// As origens de `options` são endereços como "sala.becopy/Fotos".
+    Get(Copy),
+    Serve(Serve),
+}
+#[derive(Debug, Default)]
+pub struct Serve {
+    pub folders: Vec<PathBuf>,
+    pub password: bool,
+    pub hidden: bool,
 }
 #[derive(Debug, Default)]
 pub struct Checksum {
@@ -131,6 +157,9 @@ fn path_value(arg: &OsString, name: &str) -> Option<PathBuf> {
 
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.peekable();
+    if args.next_if(|a| a == "network").is_some() {
+        return parse_network(&mut args).map(Command::Network);
+    }
     if args.next_if(|a| a == "checksum").is_some() {
         return parse_checksum(args);
     }
@@ -251,6 +280,41 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     Ok(Command::Copy(copy))
 }
 
+fn parse_network(mut args: &mut dyn Iterator<Item = OsString>) -> Result<Network, String> {
+    let Some(what) = args.next() else { return Ok(Network::Search) };
+    match &*what.to_string_lossy() {
+        "list" => match (args.next().and_then(|a| a.into_string().ok()), args.next()) {
+            (Some(a), None) if !a.is_empty() && !a.starts_with('-') => Ok(Network::List(a)),
+            _ => Err("Diga um computador, como: becopy network list sala.becopy".into()),
+        },
+        "get" => match parse(&mut args)? {
+            Command::Copy(c) if c.options.move_files || c.options.dedup != Dedup::Off => {
+                Err("--move e --duplicates não valem para cópias pela rede.".into())
+            }
+            Command::Copy(c) => Ok(Network::Get(c)),
+            _ => Err("Diga o que copiar e para onde: becopy network get sala.becopy/Fotos DESTINO".into()),
+        },
+        "serve" => {
+            let mut s = Serve::default();
+            for a in args {
+                match a.to_str() {
+                    Some("--password") => s.password = true,
+                    Some("--hidden") => s.hidden = true,
+                    Some(t) if t.starts_with('-') || t.is_empty() => {
+                        return Err(format!("Opção inválida: {t}"));
+                    }
+                    _ => s.folders.push(a.into()),
+                }
+            }
+            if s.folders.is_empty() {
+                Err("Diga qual pasta compartilhar.".into())
+            } else {
+                Ok(Network::Serve(s))
+            }
+        }
+        other => Err(format!("Comando de rede desconhecido: {other}")),
+    }
+}
 /// Lê caminhos e opções. `option` recebe o argumento, o nome e o valor, e diz se entendeu. O segundo
 /// valor devolvido é `true` se a pessoa pediu ajuda.
 fn parse_simple(
@@ -405,6 +469,14 @@ mod tests {
             &["disks", "--skip-builds"],
             &["disks", "--auto-test=x"],
             &["a", "b", "--test"],
+            &["network", "x"],
+            &["network", "list"],
+            &["network", "list", "a", "b"],
+            &["network", "serve"],
+            &["network", "serve", "a", "--move"],
+            &["network", "get", "pc/a"],
+            &["network", "get", "pc/a", "b", "--move"],
+            &["network", "get", "clean", "b"],
             &["a", "b", "--move", "--folders-only"],
             &["a", "b", "--checksum=crc"],
             &["a", "b", "--also="],
@@ -450,6 +522,21 @@ mod tests {
         assert!(d.paths == [PathBuf::from("e")] && d.test && !d.forget && d.auto_test == Some(false));
         let Ok(Command::Disks(d)) = run(&["disks"]) else { panic!() };
         assert!(d.paths.is_empty() && !d.test && d.auto_test.is_none());
+    }
+
+    #[test]
+    fn network_options() {
+        assert!(matches!(run(&["network"]), Ok(Command::Network(Network::Search))));
+        let Ok(Command::Network(Network::Get(c))) =
+            run(&["network", "get", "pc.becopy/a", "b", "--existing=skip"])
+        else {
+            panic!()
+        };
+        assert!(c.options.sources == [PathBuf::from("pc.becopy/a")] && c.options.policy == Policy::Skip);
+        let Ok(Command::Network(Network::Serve(s))) = run(&["network", "serve", "a", "--password"]) else {
+            panic!()
+        };
+        assert!(s.folders == [PathBuf::from("a")] && s.password && !s.hidden);
     }
 
     #[test]

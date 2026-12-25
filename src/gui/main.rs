@@ -13,6 +13,7 @@
 //! | `list`        | Lista de arquivos e do histórico                             |
 //! | `frame`       | Moldura sem borda, com a barra superior                      |
 //! | `main_window` | Nova cópia, Histórico, Limpar pacotes, Opções e bandeja      |
+//! | `network_page` | Rede: outros computadores e o que este compartilha   |
 //! | `copy_window` | Progresso, perguntas e relatório                             |
 //! | `tray`        | Ícone e menu da bandeja                                      |
 //! | `app`         | Estado, operações em andamento, instância única              |
@@ -33,6 +34,8 @@ mod frame;
 mod list;
 #[cfg(windows)]
 mod main_window;
+#[cfg(windows)]
+mod network_page;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]

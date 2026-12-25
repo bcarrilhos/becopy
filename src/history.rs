@@ -21,6 +21,8 @@ const BETWEEN_DESTS: &str = "\u{1f}";
 pub enum Action {
     Copy,
     Move,
+    /// Copiou de outro computador. As origens são `nome.becopy/pasta/arquivo`.
+    Fetch,
     Clean,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,8 +32,8 @@ pub enum Outcome {
     Failed,
     Cancelled,
 }
-const ACTIONS: [(&str, Action); 3] =
-    [("copy", Action::Copy), ("move", Action::Move), ("clean", Action::Clean)];
+const ACTIONS: [(&str, Action); 4] =
+    [("copy", Action::Copy), ("move", Action::Move), ("fetch", Action::Fetch), ("clean", Action::Clean)];
 const OUTCOMES: [(&str, Outcome); 3] =
     [("done", Outcome::Done), ("failed", Outcome::Failed), ("cancelled", Outcome::Cancelled)];
 
@@ -56,7 +58,8 @@ pub struct Record {
 impl Record {
     /// Todos os itens escolhidos foram guardados, então dá para fazer de novo?
     pub fn repeatable(&self) -> bool {
-        self.action != Action::Clean
+        // De outro computador, a cópia começa na página Rede: pode precisar de senha.
+        matches!(self.action, Action::Copy | Action::Move)
             && !self.dests.is_empty()
             && !self.sources.is_empty()
             && self.sources.len() == self.source_count

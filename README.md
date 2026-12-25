@@ -18,6 +18,7 @@ Copiador de arquivos multithread em Rust, para Windows, Linux e Redox OS. Ajusta
 - **Espera a rede ou o disco voltar** se a conexão cair no meio, e continua de onde parou.
 - **Copia arquivos em uso** por outros programas, no Windows.
 - **Copia para vários destinos** ao mesmo tempo.
+- **Compartilha pastas na rede local** com outros computadores que têm o BeCopy, com ou sem senha.
 - **Gera e confere checksums** em MD5, SHA-1, SHA-256 e SHA-512, no formato do `sha256sum`.
 - **Exclui com segurança**, gravando dados aleatórios por cima antes.
 - **Mostra cada arquivo** e o estado dele, e deixa pular qualquer um durante a cópia.
@@ -102,6 +103,29 @@ Com várias cópias pedidas, uma espera a outra terminar, em vez de disputarem o
 
 ![Cópia esperando a vez na fila](docs/images/window-queue.png)
 
+## Rede local
+
+Cada computador com BeCopy pode mostrar pastas aos outros da mesma rede e copiar das que eles mostram. **Tudo vem desligado e nenhuma pasta é compartilhada até você escolher.**
+
+Em **Rede > Compartilhar**, ligue o que quiser:
+
+- **Aparecer na rede** mostra o computador aos outros como `nomedopc.becopy`.
+- **Servidor de arquivos** deixa copiar as pastas da lista, sem poder alterar nada nelas.
+- **Senha** é opcional. Sem ela, qualquer um na mesma rede pode copiar.
+
+![Pastas compartilhadas](docs/images/window-share.png)
+
+No outro computador, **Rede > Computadores** mostra quem está visível. Clique duas vezes para abrir, selecione o que quer e clique em Copiar. Quem não aparece na lista ainda abre pelo endereço IP.
+
+![Pasta de outro computador](docs/images/window-network.png)
+
+- O nome `.becopy` só funciona dentro do BeCopy, não no navegador nem no Explorer.
+- Usa a porta 24275, TCP e UDP. Ao ligar, o Windows pode perguntar se permite o acesso: aceite em redes privadas. Quem só copia não precisa abrir nada.
+- A conexão é cifrada. Com senha, os dois lados provam que a conhecem sem enviá-la, e no disco fica só um hash. Sem senha, não há como saber quem está do outro lado.
+- Só atende endereços da rede local. Depois de 16 senhas erradas, o endereço espera um minuto.
+- Se a conexão cair, a cópia espera e continua. Pacotes, conflitos, conferência e relatório funcionam como nas outras cópias.
+- Ainda não dá para enviar arquivos ao outro computador, mover, vincular repetidos, usar vários destinos nem revisar a lista antes.
+
 ## Usar no terminal
 
 ![Cópia em andamento no terminal](docs/images/progress.png)
@@ -110,6 +134,7 @@ Com várias cópias pedidas, uma espera a outra terminar, em vez de disputarem o
 becopy ORIGEM [ORIGEM...] DESTINO [opções]
 becopy clean PASTA [PASTA...] [--builds] [--confirm]
 becopy disks [PASTA...] [--test] [--forget] [--auto-test=on|off]
+becopy network [list NOME.becopy | get NOME.becopy/ITEM DESTINO | serve PASTA]
 becopy checksum ITEM [ITEM...] [--algorithm=NOME] [--output=ARQUIVO]
 becopy check ARQUIVO [ARQUIVO...]
 becopy erase ITEM [ITEM...] [--passes=N] [--confirm]
@@ -149,6 +174,17 @@ Na janela, essas funções ficam em Ferramentas:
 ![Ferramentas](docs/images/window-tools.png)
 
 Em SSD e pendrive, o próprio disco pode guardar cópias antigas que nenhum programa alcança. Para esses, criptografar o disco protege mais.
+
+### Rede
+
+```bash
+becopy network                                        # computadores visíveis
+becopy network list sala.becopy/Fotos                 # o que há na pasta
+becopy network get sala.becopy/Fotos /mnt/backup      # copia
+becopy network serve ~/Fotos --password               # compartilha até o Ctrl+C
+```
+
+A senha vem de `BECOPY_PASSWORD` ou é perguntada.
 
 ### Testar os discos
 
@@ -194,6 +230,7 @@ O projeto é novo. Comece com arquivos que tenham backup.
 - **Links simbólicos** são recriados no Linux. No Windows, links e junções não são copiados e aparecem no relatório.
 - **Dono e ACLs** só são copiados com `--permissions` ou a opção da janela. O dono exige administrador. Outros atributos estendidos não são copiados.
 - **A exclusão segura é definitiva**, sem Lixeira.
+- **Compartilhar sem senha** deixa as pastas escolhidas abertas a todos na mesma rede. Em redes que não são suas, use senha ou desligue.
 - **O comando do fim** roda com as suas permissões. Use só comandos em que você confia.
 
 Estas regras o código não pode quebrar:
@@ -204,6 +241,7 @@ Estas regras o código não pode quebrar:
 4. A exclusão de pacotes não segue links nem sai da pasta do pacote.
 5. A exclusão segura não segue links nem sobrescreve um arquivo que ainda tem outro nome (hardlink).
 6. Com vários destinos, a origem só é movida depois que todas as outras cópias deram certo.
+7. O servidor de arquivos nunca grava e nunca sai das pastas compartilhadas.
 
 ## Compilar
 
@@ -232,6 +270,7 @@ cargo test --release
 | `src/settings.rs` | Preferências da janela |
 | `src/history.rs` | Histórico das operações |
 | `src/eta.rs` | Calcula o tempo que falta |
+| `src/net/` | Rede local: descoberta, conexão cifrada, servidor e cópia |
 | `src/packages.rs` | Reconhece, mede e exclui pastas de pacotes |
 | `src/platform/` | O que muda entre Windows, Linux e Redox OS |
 | `src/main.rs`, `src/cli.rs` | Programa de terminal |

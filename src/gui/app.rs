@@ -3,12 +3,14 @@
 use crate::copy_window::CopyWindow;
 use crate::dialogs::{self, Taskbar};
 use crate::main_window::{DiskNews, MainWindow, PAGE_COPY};
+use crate::network_page::News;
 use crate::theme;
 use crate::tray::{self, TRAY_MESSAGE};
 use crate::win::{self, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use becopy::Options;
 use becopy::explorer;
 use becopy::history::{History, Record};
+use becopy::net::Source;
 use becopy::operation::Request;
 use becopy::queue::Queue;
 use becopy::settings::{Packages, Settings, Startup};
@@ -47,6 +49,7 @@ const REQUEST_MESSAGE: u32 = WM_APP + 1;
 const QUIT_MESSAGE: u32 = WM_APP + 2;
 const CLOSE_MESSAGE: u32 = WM_APP + 3;
 const DISKS_MESSAGE: u32 = WM_APP + 4;
+const NETWORK_MESSAGE: u32 = WM_APP + 5;
 const BUSY: LRESULT = 2;
 const TIMER: usize = 1;
 /// Intervalo entre as tentativas ao esperar outra instância.
@@ -189,6 +192,13 @@ impl App {
         explorer::unregister();
         Ok(())
     }
+    /// Copia de outro computador da rede.
+    pub fn fetch(&self, from: Source, dest: PathBuf) {
+        let settings = self.settings();
+        let options = settings.options(Vec::new(), dest, false);
+        let ask_packages = settings.packages == Packages::Ask;
+        self.begin(Request::Fetch { from, options, ask_packages }, false);
+    }
     /// Limpeza de pacotes. Sempre pergunta antes de excluir.
     pub fn clean(&self, roots: Vec<PathBuf>) {
         self.begin(MainWindow::clean_request(roots), false);
@@ -312,10 +322,18 @@ fn icon(w: i32, h: i32) -> HICON {
 }
 /// Faz um trabalho demorado em outra thread e entrega o resultado na da interface.
 pub fn in_background(work: impl FnOnce() -> DiskNews + Send + 'static) {
+    background(DISKS_MESSAGE, work);
+}
+/// O mesmo, para a página Rede.
+pub fn network_background(work: impl FnOnce() -> News + Send + 'static) {
+    background(NETWORK_MESSAGE, work);
+}
+/// Cada mensagem leva sempre o mesmo tipo: é por ela que `hub_proc` sabe o que recebeu.
+fn background<T: 'static>(message: u32, work: impl FnOnce() -> T + Send + 'static) {
     let hub = app().hub() as usize;
     std::thread::spawn(move || {
         let news = Box::into_raw(Box::new(work()));
-        if !win::post(hub as HWND, DISKS_MESSAGE, 0, news as LPARAM) {
+        if !win::post(hub as HWND, message, 0, news as LPARAM) {
             // SAFETY: a mensagem não foi, então o conteúdo ainda é nosso.
             drop(unsafe { Box::from_raw(news) });
         }
@@ -375,6 +393,10 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         DISKS_MESSAGE => {
             // SAFETY: só `in_background` manda esta mensagem, com a posse da caixa.
             app.main().disk_news(*unsafe { Box::from_raw(l as *mut DiskNews) });
+        }
+        NETWORK_MESSAGE => {
+            // SAFETY: só `network_background` manda esta mensagem, com a posse da caixa.
+            app.main().network.news(*unsafe { Box::from_raw(l as *mut News) });
         }
         QUIT_MESSAGE => {
             if app.active() > 0 {

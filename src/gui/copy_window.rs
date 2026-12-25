@@ -232,6 +232,9 @@ impl CopyWindow {
     fn is_move(&self) -> bool {
         self.operation.borrow().request.is_move()
     }
+    fn is_remote(&self) -> bool {
+        matches!(self.operation.borrow().request, Request::Fetch { .. })
+    }
     /// Checksums e exclusão segura: o resultado é o que a pessoa quer ver, então a janela não se
     /// fecha sozinha no fim.
     fn is_tool(&self) -> bool {
@@ -241,7 +244,8 @@ impl CopyWindow {
     /// Com conferência, cada byte é trabalhado duas vezes.
     fn verifies(&self) -> bool {
         matches!(&self.operation.borrow().request,
-            Request::Copy { options, .. } if options.verify || options.move_files)
+            Request::Copy { options, .. } | Request::Fetch { options, .. }
+                if options.verify || options.move_files)
     }
 
     // ------------------------------------------------------------ montagem
@@ -360,7 +364,7 @@ impl CopyWindow {
                 if full {
                     y += s(DETAIL) * 5 + s(6);
                 }
-                let open = copying && app().settings().file_list;
+                let open = copying && app().settings().file_list && !self.is_remote();
                 if open {
                     files_box = Some(rect(m, y, right, y + s(FILES_HEIGHT)));
                     y += s(FILES_HEIGHT + 10);
@@ -368,7 +372,7 @@ impl CopyWindow {
                 let more = if app().settings().details { "Menos detalhes" } else { "Mais detalhes" };
                 b.get(MORE).set_label(more, "");
                 put(MORE, s(10), y + s(5), width(MORE), s(30));
-                if copying {
+                if copying && !self.is_remote() {
                     b.get(FILES).set_label(if open { "Ocultar arquivos" } else { "Mostrar arquivos" }, "");
                     put(FILES, s(14) + width(MORE), y + s(5), width(FILES), s(30));
                 }
@@ -621,6 +625,7 @@ impl CopyWindow {
         let s = self.status.borrow().clone();
         let summary = match &self.operation.borrow().request {
             Request::Clean { .. } => clean_summary(&s),
+            Request::Fetch { options, .. } => copy_summary(&s, options.dedup),
             Request::Hash { .. } => tool_summary(&s, "arquivo lido", "arquivos lidos"),
             Request::Check { .. } => tool_summary(&s, "arquivo confere", "arquivos conferem"),
             Request::Erase { .. } => tool_summary(&s, "arquivo excluído", "arquivos excluídos"),
@@ -662,6 +667,7 @@ impl CopyWindow {
             _ => Outcome::Failed,
         };
         let operation = self.operation.borrow();
+        let remote: Vec<PathBuf>;
         let (action, files, size, sources, dests) = match &operation.request {
             Request::Clean { roots, .. } => {
                 (Action::Clean, copy.purged_files, status.packages.bytes, roots, Vec::new())
@@ -671,6 +677,11 @@ impl CopyWindow {
                 let dests = std::iter::once(&options.dest).chain(&options.also);
                 let dests = dests.map(|d| std::path::absolute(d).unwrap_or(d.clone())).collect();
                 (action, copy.files_done, copy.bytes_done, &options.sources, dests)
+            }
+            Request::Fetch { from, options, .. } => {
+                remote = from.paths.iter().map(|p| format!("{}/{p}", from.remote.host.name).into()).collect();
+                let dest = std::path::absolute(&options.dest).unwrap_or(options.dest.clone());
+                (Action::Fetch, copy.files_done, copy.bytes_done, &remote, vec![dest])
             }
             // As ferramentas não copiam nada.
             _ => return,
@@ -811,7 +822,7 @@ impl CopyWindow {
                 c.text(&big, rect(m, y + s(24), right - s(70), y + s(54)), Font::Percent, INK, LEFT);
                 self.paint_chart(c, &status, !matches!(stage, Stage::Copying | Stage::Working));
                 self.paint_details(c, &status, right);
-                if stage == Stage::Copying && app().settings().file_list {
+                if stage == Stage::Copying && app().settings().file_list && !self.is_remote() {
                     c.round(self.files_box.get(), s(4), FIELD, Some(LINE));
                 }
                 c.fill(rect(0, r.bottom - s(41), r.right, r.bottom - s(40)), LINE);
@@ -821,9 +832,14 @@ impl CopyWindow {
     /// "Copiando 1.234 itens de X para Y", com os nomes das pastas em azul.
     fn paint_route(&self, c: &Canvas, files: u64, y: i32, right: i32) {
         let operation = self.operation.borrow();
-        let Request::Copy { options, .. } = &operation.request else { return };
-        let source = options.sources.first().map_or(Path::new(""), PathBuf::as_path);
-        let from = place_name(source.parent().unwrap_or(source));
+        let (from, options) = match &operation.request {
+            Request::Copy { options, .. } => {
+                let source = options.sources.first().map_or(Path::new(""), PathBuf::as_path);
+                (place_name(source.parent().unwrap_or(source)), options)
+            }
+            Request::Fetch { from, options, .. } => (from.remote.host.name.clone(), options),
+            _ => return,
+        };
         let mut to = place_name(&std::path::absolute(&options.dest).unwrap_or(options.dest.clone()));
         if !options.also.is_empty() {
             to += &format!(" e mais {}", options.also.len());

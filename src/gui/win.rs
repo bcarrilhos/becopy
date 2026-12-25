@@ -17,7 +17,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, IsWindowEnabled, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -95,6 +96,10 @@ pub fn to_front(h: HWND) {
 pub fn focus(h: HWND) {
     // SAFETY: sem ponteiros.
     unsafe { SetFocus(h) };
+}
+pub fn focused() -> HWND {
+    // SAFETY: sem argumentos.
+    unsafe { GetFocus() }
 }
 pub fn enable(h: HWND, on: bool) {
     // SAFETY: sem ponteiros.

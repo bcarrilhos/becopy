@@ -92,20 +92,29 @@ const INSTALLERS: &[&str] = &[
 
 /// Esta pasta é de pacotes? Só olha o disco quando o nome já combinou com uma regra.
 pub fn classify(dir: &Path) -> Option<Category> {
-    let name = dir.file_name()?;
     let is_file = |p: &Path| p.metadata().is_ok_and(|m| m.is_file());
+    let beside = |f: &str| {
+        let parent = dir.parent().unwrap_or(dir);
+        if !f.contains('*') {
+            return is_file(&parent.join(f));
+        }
+        fs::read_dir(parent)
+            .is_ok_and(|d| d.flatten().any(|e| matches(&e.file_name(), f) && is_file(&e.path())))
+    };
+    classify_by(dir.file_name()?, beside, |f| is_file(&dir.join(f)))
+}
+/// As mesmas regras para uma pasta que não está neste computador. `beside` e `inside` dizem se há um
+/// arquivo com este nome (ou curinga) ao lado ou dentro dela.
+pub(crate) fn classify_by(
+    name: &OsStr,
+    beside: impl Fn(&str) -> bool,
+    mut inside: impl FnMut(&str) -> bool,
+) -> Option<Category> {
     RULES.iter().filter(|r| same_name(name, r.0)).find_map(|(_, category, marker)| {
         let hit = match marker {
             Always => true,
-            Inside(file) => is_file(&dir.join(file)),
-            Beside(files) => files.iter().any(|f| {
-                let parent = dir.parent().unwrap_or(dir);
-                if !f.contains('*') {
-                    return is_file(&parent.join(f));
-                }
-                fs::read_dir(parent)
-                    .is_ok_and(|d| d.flatten().any(|e| matches(&e.file_name(), f) && is_file(&e.path())))
-            }),
+            Inside(file) => inside(file),
+            Beside(files) => files.iter().any(|f| beside(f)),
         };
         hit.then_some(*category)
     })

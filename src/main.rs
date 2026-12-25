@@ -1,6 +1,7 @@
 //! BeCopy pela linha de comando.
 
 mod cli;
+mod network;
 
 use becopy::disks::{self, Catalog, Connected};
 use becopy::{
@@ -39,6 +40,7 @@ fn main() -> ExitCode {
         Command::Copy(c) => copy(c),
         Command::Clean(c) => clean(&c),
         Command::Disks(d) => show_disks(&d),
+        Command::Network(n) => network::run(n),
         Command::Checksum(c) => make_checksums(&c),
         Command::Check(files) => check(&files),
         Command::Erase(e) => erase_all(&e),

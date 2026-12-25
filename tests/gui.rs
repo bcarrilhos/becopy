@@ -1,6 +1,7 @@
 //! Abre a janela de verdade e copia por ela. Só no Windows.
 #![cfg(windows)]
 
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -52,9 +53,16 @@ fn opens_copies_asks_and_quits() {
     // Com uma operação aberta, `--quit` recusa.
     assert_eq!(gui(&["--quit"], &[]).status().unwrap().code(), Some(2));
 
+    // Sem a pessoa ligar, nada fica aberto para a rede. A configuração só vale na próxima vez.
+    let network = || TcpStream::connect(("127.0.0.1", becopy::net::PORT)).is_ok();
+    assert!(!network());
+    let config = format!("serving\ton\nfolder\t{}\n", src.display());
+    std::fs::write(root.join("becopy/network.tsv"), config).unwrap();
+
     first.kill().unwrap();
     first.wait().unwrap();
     let mut second = gui(&["--startup"], &[]).spawn().unwrap();
+    wait_for("compartilhar o que foi ligado", network);
     wait_for("encerrar", || {
         let _ = gui(&["--quit"], &[]).status();
         second.try_wait().unwrap().is_some_and(|s| s.success())
