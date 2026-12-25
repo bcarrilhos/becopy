@@ -31,9 +31,9 @@ O vínculo de arquivos repetidos depende de o sistema de arquivos aceitar hardli
 
 ## Instalar
 
-As versões serão publicadas em [Releases](https://github.com/bcarrilhos/becopy/releases): um ZIP para Windows e um `.tar.gz` para Linux, cada um com um executável único. Enquanto não houver uma, [compile você mesmo](#compilar).
+Baixe em [Releases](https://github.com/bcarrilhos/becopy/releases) o ZIP para Windows ou o `.tar.gz` para Linux. Cada um traz um executável único, que roda sem instalar nada. Se preferir, [compile você mesmo](#compilar).
 
-No Windows, o executável não terá assinatura digital no início, então o SmartScreen deve avisar na primeira vez.
+No Windows, o executável ainda não tem assinatura digital, então o SmartScreen deve avisar na primeira vez.
 
 ## Usar
 
