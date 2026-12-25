@@ -138,7 +138,7 @@ fn read_sequential(files: &[(PathBuf, u64)], stop: &AtomicBool) -> Option<u64> {
         }
     }
     let seconds = start?.elapsed().as_secs_f64();
-    (bytes > 0 && seconds > 0.0).then(|| (bytes as f64 / seconds) as u64)
+    (bytes > 0 && seconds > 0.0).then_some((bytes as f64 / seconds) as u64)
 }
 
 /// Arquivos, buffer e sorteio de uma thread. Cada uma tem as próprias aberturas, porque o Windows
