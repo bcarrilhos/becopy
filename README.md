@@ -15,6 +15,12 @@ Copiador de arquivos multithread em Rust, para Windows, Linux e Redox OS. Ajusta
 - **Limpa pacotes** de uma pasta, mostrando a lista e o tamanho antes.
 - **Vincula arquivos repetidos** por hardlink, comparando o conteúdo.
 - **Confere a cópia** relendo o destino do disco.
+- **Espera a rede ou o disco voltar** se a conexão cair no meio, e continua de onde parou.
+- **Copia arquivos em uso** por outros programas, no Windows.
+- **Copia para vários destinos** ao mesmo tempo.
+- **Gera e confere checksums** em MD5, SHA-1, SHA-256 e SHA-512, no formato do `sha256sum`.
+- **Exclui com segurança**, gravando dados aleatórios por cima antes.
+- Também copia permissões, cria só a estrutura de pastas e roda um comando no fim.
 
 ![Resumo de uma cópia e de uma segunda passada](docs/images/summary.png)
 
@@ -58,6 +64,9 @@ O que falhar aparece em um relatório, que pode ser salvo em CSV, e dá para ten
 becopy ORIGEM [ORIGEM...] DESTINO [opções]
 becopy clean PASTA [PASTA...] [--builds] [--confirm]
 becopy disks [PASTA...] [--test] [--forget] [--auto-test=on|off]
+becopy checksum ITEM [ITEM...] [--algorithm=NOME] [--output=ARQUIVO]
+becopy check ARQUIVO [ARQUIVO...]
+becopy erase ITEM [ITEM...] [--passes=N] [--confirm]
 ```
 
 `DESTINO` é a pasta que recebe os itens. Alguns exemplos:
@@ -66,6 +75,8 @@ becopy disks [PASTA...] [--test] [--forget] [--auto-test=on|off]
 becopy projetos /mnt/backup --skip-packages             # sem node_modules, .venv e afins
 becopy fotos videos /mnt/hd --verify --duplicates=link  # confere e vincula repetidos
 becopy D:\fotos E:\backup --move                        # move; confere antes de apagar
+becopy fotos /mnt/hd --also=/mnt/nas --checksum         # dois destinos, com os hashes gravados
+becopy projetos /mnt/hd --after="systemctl suspend"     # roda um comando no fim
 ```
 
 Rodar de novo copia só o que mudou. `becopy --help` lista todas as opções.
@@ -77,6 +88,17 @@ O código de saída é 0 se deu tudo certo, 1 se houve falhas e 2 se o uso estav
 `becopy clean` lista as pastas de pacotes e o tamanho de cada uma. Só exclui com `--confirm`.
 
 ![Lista de pacotes encontrados](docs/images/clean.png)
+
+### Checksums e exclusão segura
+
+```bash
+becopy checksum fotos             # grava fotos.sha256 ao lado da pasta
+becopy check fotos.sha256         # confere se algo mudou
+becopy erase segredo.txt          # mostra o que seria excluído
+becopy erase segredo.txt --confirm
+```
+
+Na janela, essas funções ficam em Ferramentas. Em SSD e pendrive, o próprio disco pode guardar cópias antigas que nenhum programa alcança. Para esses, criptografar o disco protege mais.
 
 ### Testar os discos
 
@@ -105,6 +127,14 @@ O BeCopy começa pelo número de núcleos e pelo tipo de disco, mede a velocidad
 
 Em um disco já testado, a cópia começa com o número de threads em que ele rende, entre 2 e 16. O teste também corrige o tipo: um SSD externo passa a usar a coluna SSD, e um HD externo, a coluna HD. Como ele mede só a leitura, o ajuste durante a cópia continua valendo.
 
+## Quando algo atrapalha a cópia
+
+**A rede caiu ou o disco foi desconectado.** A cópia pausa, avisa e tenta de novo a cada 2 segundos. Quando o mesmo disco volta, ela continua. O arquivo que estava no meio recomeça do zero, e os prontos não são copiados de novo. No terminal, `--no-wait` encerra em vez de esperar.
+
+**Um arquivo está em uso.** No Windows, ele fica para o fim e é lido de uma cópia de sombra do disco. Isso exige administrador, então o Windows pede permissão uma vez, só se houver algum arquivo assim. Se você recusar, ele aparece no relatório. Funciona em discos locais NTFS. Na janela já vem ligado, e no terminal é `--locked-files`.
+
+**São vários destinos.** Cada um tem as próprias threads, e um destino com falha não para os outros. A origem é lida uma vez para cada destino.
+
 ## Antes de confiar seus dados
 
 O projeto é novo. Comece com arquivos que tenham backup.
@@ -112,7 +142,9 @@ O projeto é novo. Comece com arquivos que tenham backup.
 - **A exclusão de pacotes é definitiva**, sem Lixeira.
 - **Hardlink:** editar um arquivo vinculado altera os outros iguais a ele.
 - **Links simbólicos** são recriados no Linux. No Windows, links e junções não são copiados e aparecem no relatório.
-- **Dono, ACLs e atributos estendidos** não são copiados. Datas e permissões comuns, sim.
+- **Dono e ACLs** só são copiados com `--permissions` ou a opção da janela. O dono exige administrador. Outros atributos estendidos não são copiados.
+- **A exclusão segura é definitiva**, sem Lixeira.
+- **O comando do fim** roda com as suas permissões. Use só comandos em que você confia.
 
 Estas regras o código não pode quebrar:
 
@@ -120,6 +152,8 @@ Estas regras o código não pode quebrar:
 2. Ao mover entre discos, a origem só é apagada depois de conferir o destino.
 3. Nada é criado por cima de um arquivo que a leitura inicial não viu.
 4. A exclusão de pacotes não segue links nem sai da pasta do pacote.
+5. A exclusão segura não segue links nem sobrescreve um arquivo que ainda tem outro nome (hardlink).
+6. Com vários destinos, a origem só é movida depois que todas as outras cópias deram certo.
 
 ## Compilar
 
@@ -134,6 +168,11 @@ cargo test --release
 |---|---|
 | `src/plan.rs` | Lê as origens e monta o plano, sem tocar no destino |
 | `src/job.rs` | Executa o plano com várias threads |
+| `src/group.rs` | Copia para vários destinos ao mesmo tempo |
+| `src/place.rs` | Reconhece um disco que caiu e voltou |
+| `src/checksum.rs` | Gera e confere arquivos de checksum |
+| `src/erase.rs` | Exclusão segura |
+| `src/after.rs` | Roda o comando do fim |
 | `src/tuner.rs` | Decide quantas threads usar |
 | `src/probe.rs` | Mede a velocidade de leitura de um disco |
 | `src/disks.rs` | Guarda as medidas e testa discos novos em segundo plano |
@@ -155,7 +194,7 @@ Issues são bem-vindas desde já. Ajuda especialmente:
 - sugestões de pastas de pacotes a reconhecer;
 - tradução da interface, hoje só em português.
 
-Antes de enviar, rode `cargo fmt`, `cargo clippy --all-targets` e `cargo test`. Nomes de arquivos, funções e opções ficam em inglês. Mudança que toque nas quatro regras acima precisa vir com teste.
+Antes de enviar, rode `cargo fmt`, `cargo clippy --all-targets` e `cargo test`. Nomes de arquivos, funções e opções ficam em inglês. Mudança que toque nas regras acima precisa vir com teste.
 
 ## Licença
 
