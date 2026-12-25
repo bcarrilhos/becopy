@@ -11,6 +11,7 @@
 
 use crate::buffer::{Buffer, PAGE};
 use crate::error::{Cause, Failure, Reaction};
+use crate::eta::Eta;
 use crate::plan::{Dir, Entry, Issue, Kind, PackageDir, Plan, Root};
 use crate::platform::{self, Attrs, read_full, write_full};
 use crate::tuner::{self, Shape, Tuner};
@@ -54,8 +55,10 @@ pub struct Snapshot {
     pub excluded: u64,
     pub packages_purged: u64,
     pub packages_kept: u64,
-    /// Bytes de trabalho por segundo.
+    /// Bytes de trabalho por segundo, na média dos últimos segundos.
     pub speed: f64,
+    /// Segundos que faltam. `None` enquanto não há medição suficiente.
+    pub remaining: Option<f64>,
     /// Tempo de cópia, sem contar pausas.
     pub seconds: f64,
     pub threads: usize,
@@ -236,6 +239,7 @@ struct State {
     paused: bool,
     notice: Option<String>,
     speed: f64,
+    remaining: Option<f64>,
     seconds: f64,
 }
 
@@ -277,6 +281,7 @@ impl Inner {
             paused: false,
             notice: None,
             speed: 0.0,
+            remaining: None,
             seconds: 0.0,
         };
         let n = Counters::default();
@@ -403,7 +408,11 @@ impl Inner {
                 self.enqueue(&mut s, item);
             }
             s.cap = limit(0);
-            s.target = if self.options.threads.is_some() { s.cap } else { tuner::initial(s.cap) };
+            s.target = if self.options.threads.is_some() {
+                s.cap
+            } else {
+                tuner::initial(s.cap, &plan.src_disk, &plan.dst_disk)
+            };
             self.spawn_workers(&mut s);
         }
         self.supervise(limit);
@@ -443,6 +452,7 @@ impl Inner {
     fn supervise(self: &Arc<Self>, limit: impl Fn(u64) -> usize) {
         let _awake = platform::KeepAwake::new();
         let mut tuner = Tuner::new();
+        let mut eta = Eta::default();
         let mut last = Instant::now();
         let work = || self.n.copied.load(Relaxed) + self.n.checked.load(Relaxed);
         let (mut bytes, mut files) = (work(), self.n.done.load(Relaxed));
@@ -465,7 +475,12 @@ impl Inner {
                 continue;
             }
             s.seconds += dt;
-            s.speed = if s.speed == 0.0 { bps } else { s.speed * 0.75 + bps * 0.25 };
+            // Média de uns 5 segundos. O ajuste de threads usa a medida crua, em `bps`.
+            let weight = (dt / 5.0).min(1.0);
+            s.speed = if s.speed == 0.0 { bps } else { s.speed + (bps - s.speed) * weight };
+            eta.record(dt, bps * dt, fps * dt);
+            let left = self.left();
+            s.remaining = eta.update(dt, left.0 as f64, left.1 as f64);
             if self.options.threads.is_none() && !ending {
                 s.cap = limit(self.buffers.load(Relaxed));
                 s.target = tuner.tick(s.target, s.cap, self.options.profile, bps, fps);
@@ -1204,6 +1219,15 @@ impl Inner {
         self.begin_copy(item, src);
     }
 
+    /// Bytes de trabalho e arquivos que faltam.
+    fn left(&self) -> (u64, u64) {
+        let get = |c: &AtomicU64| c.load(Relaxed);
+        let n = &self.n;
+        let work = get(&n.total) * (1 + u64::from(self.options.verify));
+        let settled = get(&n.done) + get(&n.skipped) + get(&n.failed);
+        let files = get(&n.files).saturating_sub(settled);
+        (work.saturating_sub(get(&n.copied) + get(&n.checked)), files)
+    }
     fn snapshot(&self) -> Snapshot {
         let get = |c: &AtomicU64| c.load(Relaxed);
         let n = &self.n;
@@ -1229,6 +1253,7 @@ impl Inner {
             packages_purged: get(&n.purged),
             packages_kept: get(&n.kept),
             speed: s.speed,
+            remaining: s.remaining,
             seconds: s.seconds,
             threads: s.target,
         }

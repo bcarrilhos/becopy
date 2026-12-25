@@ -64,11 +64,11 @@ O código de saída é 0 se deu tudo certo, 1 se houve falhas e 2 se o uso estav
 
 O BeCopy começa pelo número de núcleos e pelo tipo de disco, mede a velocidade a cada segundo e só mantém as threads que ajudam.
 
-| Perfil | CPU | Memória da cópia | SSD | HD | Rede |
-|---|---|---|---|---|---|
-| Leve | 60% | até 128 MB | núcleos ÷ 4 (mín. 2) | 1 | 2 |
-| Automático | 88% | até 1 GB | núcleos × 4 (8 a 64) | 2 a 4 | núcleos × 2 (8 a 32) |
-| Máximo | 97% | até 2 GB | núcleos × 8 (16 a 128) | 3 a 6 | 64 |
+| Perfil | CPU | Memória da cópia | SSD | HD | USB | Rede |
+|---|---|---|---|---|---|---|
+| Leve | 60% | até 128 MB | núcleos ÷ 4 (mín. 2) | 1 | 2 | 2 |
+| Automático | 88% | até 1 GB | núcleos × 4 (8 a 64) | 2 a 4 | 16 | núcleos × 2 (8 a 32) |
+| Máximo | 97% | até 2 GB | núcleos × 8 (16 a 128) | 3 a 6 | 32 | 64 |
 
 ## Antes de confiar seus dados
 
@@ -100,6 +100,7 @@ cargo test --release
 | `src/plan.rs` | Lê as origens e monta o plano, sem tocar no destino |
 | `src/job.rs` | Executa o plano com várias threads |
 | `src/tuner.rs` | Decide quantas threads usar |
+| `src/eta.rs` | Calcula o tempo que falta |
 | `src/packages.rs` | Reconhece, mede e exclui pastas de pacotes |
 | `src/platform/` | O que muda entre Windows, Linux e Redox OS |
 | `src/main.rs`, `src/cli.rs` | Programa de terminal |

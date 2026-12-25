@@ -63,7 +63,9 @@ pub(crate) fn limit(p: Profile, src: &DiskInfo, dst: &DiskInfo, chunk: usize, bu
     let threads = match worst(src, dst) {
         Disk::Hdd if same_device(src, dst) => pick(p, [1, 2, 3]),
         Disk::Hdd => pick(p, [1, 4, 6]),
-        Disk::Usb => pick(p, [1, 4, 8]),
+        // Um SSD externo aguenta bem mais do que um pendrive, e o sistema não diz qual é. O teto é
+        // alto, a cópia começa com poucas (ver `initial`) e o ajuste só sobe se render.
+        Disk::Usb => pick(p, [2, 16, 32]),
         Disk::Net => pick(p, [2, (c * 2).clamp(8, 32), 64]),
         Disk::Ssd => pick(p, [(c / 4).max(2), (c * 4).clamp(8, 64), (c * 8).clamp(16, 128)]),
     };
@@ -73,8 +75,9 @@ pub(crate) fn limit(p: Profile, src: &DiskInfo, dst: &DiskInfo, chunk: usize, bu
         .map_or(ceiling / 2, |m| ((m.available + buffers) / 100 * pick(p, [3, 12, 25])).min(ceiling));
     ((budget / chunk as u64) as usize).clamp(1, threads.min(MAX_THREADS))
 }
-pub(crate) fn initial(limit: usize) -> usize {
-    cores().clamp(2, 8).min(limit)
+pub(crate) fn initial(limit: usize, src: &DiskInfo, dst: &DiskInfo) -> usize {
+    let start = if worst(src, dst) == Disk::Usb { 4 } else { cores().clamp(2, 8) };
+    start.min(limit)
 }
 
 /// O que o ajuste está testando.

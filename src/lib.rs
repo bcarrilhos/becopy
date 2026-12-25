@@ -15,6 +15,7 @@
 
 mod buffer;
 mod error;
+mod eta;
 mod job;
 mod options;
 pub mod packages;

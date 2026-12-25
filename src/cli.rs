@@ -187,6 +187,18 @@ pub fn duration(seconds: f64) -> String {
         _ => format!("{} h {:02} min", s / 3600, s % 3600 / 60),
     }
 }
+/// Tempo que falta, arredondado: é uma previsão, e segundos exatos só fariam o número piscar.
+fn rough(seconds: f64) -> String {
+    match seconds {
+        s if s < 5.0 => "pouco".into(),
+        s if s < 60.0 => format!("{} s", (s / 5.0).round() as u64 * 5),
+        s if s < 3570.0 => format!("{} min", (s / 60.0).round() as u64),
+        s => {
+            let tens = (s / 600.0).round() as u64;
+            format!("{} h {:02} min", tens / 6, tens % 6 * 10)
+        }
+    }
+}
 pub fn disk(d: Disk) -> &'static str {
     match d {
         Disk::Ssd => "SSD",
@@ -210,8 +222,10 @@ pub fn progress(s: &Snapshot, verify: bool) -> String {
     if !s.finished && s.speed > 0.0 {
         // Com conferência, cada byte é trabalhado duas vezes: mostra a velocidade de cópia.
         let speed = if verify { s.speed / 2.0 } else { s.speed };
-        let left = s.work_total.saturating_sub(s.work_done) as f64 / s.speed;
-        line += &format!("  {}/s  falta {}", bytes(speed as u64), duration(left));
+        line += &format!("  {}/s", bytes(speed as u64));
+        if let Some(t) = s.remaining {
+            line += &format!("  falta {}", rough(t));
+        }
     }
     line
 }
@@ -263,5 +277,6 @@ mod tests {
         assert_eq!(bytes(5), "5 B");
         assert_eq!(plural(1234567, "x", "arquivos"), "1.234.567 arquivos");
         assert_eq!(duration(75.0), "1 min 15 s");
+        assert_eq!([3.0, 42.0, 1990.0, 7300.0].map(rough), ["pouco", "40 s", "33 min", "2 h 00 min"]);
     }
 }
