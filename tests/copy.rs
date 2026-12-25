@@ -79,7 +79,7 @@ fn assert_same(a: &Path, b: &Path) {
     }
 }
 fn run_with_issues(o: Options) -> (Snapshot, Vec<becopy::Issue>) {
-    let mut job = Job::start(Plan::scan(o, &AtomicBool::new(false)).unwrap());
+    let job = Job::start(Plan::scan(o, &AtomicBool::new(false)).unwrap());
     job.wait();
     (job.snapshot(), job.issues())
 }
@@ -387,7 +387,7 @@ fn clean_finds_and_removes_only_packages() {
 fn pause_and_resume() {
     let t = Temp::new();
     sample(&t);
-    let mut job = Job::start(Plan::scan(t.options(&["src"], "out"), &AtomicBool::new(false)).unwrap());
+    let job = Job::start(Plan::scan(t.options(&["src"], "out"), &AtomicBool::new(false)).unwrap());
     job.pause(true);
     std::thread::sleep(Duration::from_millis(400));
     let a = job.snapshot();
@@ -590,7 +590,7 @@ fn unknown_disks_are_learned() {
         assert_eq!(plan.tested.len(), 1);
         assert_eq!(Catalog::load(&file).unwrap().disks.len(), 1);
     }
-    let mut job = Job::start(plan);
+    let job = Job::start(plan);
     job.wait();
     assert_eq!(job.snapshot().files_failed, 0);
     assert_same(&t.path("src"), &t.path("a/src"));

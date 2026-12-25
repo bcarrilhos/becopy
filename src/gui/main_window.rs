@@ -1,0 +1,815 @@
+//! Janela principal: Nova cópia, Limpar pacotes, Opções e Menu da bandeja.
+
+use crate::app::{self, app};
+use crate::controls::{Buttons, Look};
+use crate::dialogs;
+use crate::frame::{self, BAR, Frame};
+use crate::theme::*;
+use crate::win::{self, Child, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use becopy::disks::{self, Catalog, Connected};
+use becopy::operation::Request;
+use becopy::settings::{Packages, Settings, Startup};
+use becopy::text::{bytes, disk, plural};
+use becopy::{Dedup, Profile, Speed};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::AtomicBool;
+use windows_sys::Win32::Graphics::Gdi::PtInRect;
+use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
+use windows_sys::Win32::UI::Shell::{
+    DragAcceptFiles, SHACF_AUTOSUGGEST_FORCE_ON, SHACF_FILESYS_DIRS, SHAutoComplete,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const PAGE_COPY: u16 = 100;
+pub const PAGE_CLEAN: u16 = 101;
+pub const PAGE_OPTIONS: u16 = 102;
+pub const PAGE_TRAY: u16 = 103;
+const PAGES: [(u16, &str); 4] = [
+    (PAGE_COPY, "Nova cópia"),
+    (PAGE_CLEAN, "Limpar pacotes"),
+    (PAGE_OPTIONS, "Opções"),
+    (PAGE_TRAY, "Menu da bandeja"),
+];
+pub const CLEAN_PICK: u16 = 104;
+const FILES: u16 = 105;
+const FOLDERS: u16 = 106;
+const PASTE: u16 = 107;
+const CLEAR: u16 = 108;
+const DEST: u16 = 109;
+const DEST_PICK: u16 = 110;
+pub const COPY: u16 = 111;
+pub const MOVE: u16 = 112;
+const REPORT: u16 = 113;
+const EXCLUDE: u16 = 114;
+const RESET: u16 = 115;
+pub const PACKAGES: [u16; 3] = [120, 121, 122];
+pub const PURGE: u16 = 123;
+const BUILDS: u16 = 124;
+pub const DEDUP: [u16; 3] = [125, 126, 127];
+const INSTALLERS: u16 = 128;
+pub const VERIFY: u16 = 129;
+pub const PROFILE: [u16; 3] = [130, 131, 132];
+pub const AUTO_START: u16 = 133;
+const STARTUP: [u16; 3] = [134, 135, 136];
+const AUTO_TEST: u16 = 137;
+/// Itens que podem aparecer no menu da bandeja. A posição é o bit em `Settings::tray_menu`.
+const TRAY_FIRST: u16 = 160;
+pub const TRAY_ITEMS: [&str; 7] = [
+    "Pacotes (node_modules, .venv…)",
+    "Arquivos repetidos",
+    "Desempenho",
+    "Conferir depois de copiar",
+    "Iniciar com o Windows",
+    "Limpar pacotes de uma pasta",
+    "Colar arquivos copiados em…",
+];
+/// Botões "Testar", um por disco.
+const DISK_FIRST: u16 = 180;
+const DISKS_MAX: usize = 16;
+
+const SIDE_WIDTH: i32 = 190;
+const PAD: i32 = 28;
+const ROW: i32 = 54;
+
+/// Linha da página Opções: título, explicação e controles à direita.
+struct Row {
+    title: String,
+    sub: String,
+    ids: Vec<u16>,
+}
+/// Um disco na página Opções.
+struct DiskRow {
+    disk: Connected,
+    state: DiskState,
+}
+#[derive(Clone, Copy)]
+enum DiskState {
+    Unknown,
+    Waiting,
+    Testing,
+    Known(Speed, u64),
+    Failed,
+}
+/// Notícia da thread que lista ou testa os discos.
+pub enum DiskNews {
+    Listed(Vec<Connected>),
+    /// O disco com este identificador foi testado.
+    Tested(String, Option<Speed>),
+}
+
+pub struct MainWindow {
+    pub hwnd: Cell<HWND>,
+    frame: Frame,
+    pub buttons: Buttons,
+    dest: Cell<HWND>,
+    exclude: Cell<HWND>,
+    page: Cell<u16>,
+    sources: RefCell<Vec<PathBuf>>,
+    disks: RefCell<Vec<DiskRow>>,
+    listing: Cell<bool>,
+    auto_test: Cell<bool>,
+    drop_area: Cell<RECT>,
+    dest_area: Cell<RECT>,
+    exclude_area: Cell<Option<RECT>>,
+    scroll: Cell<i32>,
+    content: Cell<i32>,
+}
+impl MainWindow {
+    pub fn new() -> MainWindow {
+        MainWindow {
+            hwnd: Cell::new(null_mut()),
+            frame: Frame::resizable(),
+            buttons: Buttons::default(),
+            dest: Cell::new(null_mut()),
+            exclude: Cell::new(null_mut()),
+            page: Cell::new(PAGE_COPY),
+            sources: RefCell::default(),
+            disks: RefCell::default(),
+            listing: Cell::new(false),
+            auto_test: Cell::new(true),
+            drop_area: Cell::default(),
+            dest_area: Cell::default(),
+            exclude_area: Cell::default(),
+            scroll: Cell::new(0),
+            content: Cell::new(0),
+        }
+    }
+    /// Cria a janela, escondida, com todos os controles.
+    pub fn create(&self) {
+        let area = app::work_area();
+        // SAFETY: sem ponteiros.
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() } as i32;
+        let w = (900 * dpi / 96).min(area.right - area.left);
+        let h = (780 * dpi / 96).min(area.bottom - area.top);
+        // SAFETY: textos terminados em zero.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                win::wide(app::MAIN_CLASS).as_ptr(),
+                win::wide("BeCopy").as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                (area.left + area.right - w) / 2,
+                (area.top + area.bottom - h) / 2,
+                w,
+                h,
+                null_mut(),
+                null_mut(),
+                win::instance(),
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            return;
+        }
+        use_dpi(hwnd);
+        let add = |id, text: &str, look, under| self.buttons.add(hwnd, id, text, look, under);
+        for (id, text) in PAGES {
+            add(id, text, Look::Nav, SIDE);
+        }
+        add(CLEAN_PICK, "Escolher pasta…", Look::Primary, BACK);
+        add(FILES, "Arquivos…", Look::Normal, BACK);
+        add(FOLDERS, "Pastas…", Look::Normal, BACK);
+        add(PASTE, "Colar", Look::Normal, BACK);
+        add(CLEAR, "Limpar", Look::Normal, BACK);
+        let edit = |id| {
+            let e = win::child(hwnd, &Child { class: "EDIT", text: "", style: ES_AUTOHSCROLL as u32, id });
+            win::set_font(e, new_font(14, 400));
+            e
+        };
+        self.dest.set(edit(DEST));
+        // SAFETY: controle recém-criado.
+        unsafe { SHAutoComplete(self.dest.get(), SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON) };
+        add(DEST_PICK, "Escolher…", Look::Normal, BACK);
+        add(COPY, "Copiar", Look::Primary, BACK);
+        add(MOVE, "Mover", Look::Normal, BACK);
+        add(REPORT, "Ver relatório…", Look::Normal, BACK);
+        let group = |ids: [u16; 3], texts: [&str; 3]| {
+            ids.iter().zip(texts).for_each(|(id, t)| drop(add(*id, t, Look::Segment, BACK)));
+        };
+        let switch = |id, text: &str| drop(add(id, text, Look::Switch, BACK));
+        // O texto dos interruptores não aparece, mas é o que os leitores de tela falam.
+        group(PACKAGES, ["Perguntar", "Deixar de fora", "Copiar tudo"]);
+        switch(PURGE, "Ao mover, excluir os pacotes da origem");
+        switch(BUILDS, "Tratar compilados como pacotes");
+        group(DEDUP, ["Copiar todos", "Vincular", "Copiar só um"]);
+        self.exclude.set(edit(EXCLUDE));
+        let hint = win::wide("*.iso; temp");
+        win::send(self.exclude.get(), EM_SETCUEBANNER, 1, hint.as_ptr() as LPARAM);
+        win::set_text(self.exclude.get(), app().settings().exclude);
+        switch(INSTALLERS, "Deixar instaladores de fora");
+        switch(VERIFY, "Conferir depois de copiar");
+        group(PROFILE, ["Leve", "Automático", "Máximo"]);
+        switch(AUTO_TEST, "Testar os discos novos");
+        for id in (DISK_FIRST..).take(DISKS_MAX) {
+            add(id, "Testar", Look::Normal, BACK);
+        }
+        switch(AUTO_START, "Iniciar com o Windows");
+        group(STARTUP, ["Na bandeja", "Minimizado", "A janela"]);
+        add(RESET, "Restaurar o padrão", Look::Normal, BACK);
+        for (id, text) in (TRAY_FIRST..).zip(TRAY_ITEMS) {
+            add(id, text, Look::Check, BACK);
+        }
+        app::hide_focus(hwnd);
+        // SAFETY: sem ponteiros.
+        unsafe { DragAcceptFiles(hwnd, 1) };
+        self.hwnd.set(hwnd);
+        frame::dark(hwnd);
+        self.refresh();
+    }
+
+    /// Abre a janela, se pedido em uma página específica.
+    pub fn open(&self, page: Option<u16>, how: SHOW_WINDOW_CMD) {
+        if let Some(p) = page {
+            self.set_page(p);
+        }
+        self.refresh();
+        let h = self.hwnd.get();
+        let restore = win::minimized(h) && how == SW_SHOWNORMAL;
+        win::show(h, if restore { SW_RESTORE } else { how });
+        if how != SW_SHOWMINNOACTIVE {
+            win::to_front(h);
+        }
+    }
+    fn set_page(&self, page: u16) {
+        self.page.set(page);
+        self.scroll.set(0);
+        if page == PAGE_OPTIONS {
+            self.list_disks();
+        }
+    }
+    /// Acrescenta itens a "Nova cópia", sem repetir.
+    pub fn add_sources(&self, new: Vec<PathBuf>) {
+        let key = |p: &PathBuf| p.to_string_lossy().to_lowercase();
+        let mut all = self.sources.borrow_mut();
+        for p in new {
+            if !all.iter().any(|x| key(x) == key(&p)) {
+                all.push(p);
+            }
+        }
+        drop(all);
+        self.sync();
+    }
+    pub fn refresh(&self) {
+        self.sync();
+        self.layout();
+    }
+
+    /// Leva as configurações para os controles. Chamar sempre que uma opção mudar.
+    pub fn sync(&self) {
+        let (b, c) = (&self.buttons, app().settings());
+        let starts = win::runs_at_startup();
+        let pick = |ids: [u16; 3], chosen: usize| {
+            ids.iter().enumerate().for_each(|(i, id)| b.set_on(*id, i == chosen));
+        };
+        pick(PACKAGES, c.packages as usize);
+        pick(DEDUP, c.dedup as usize);
+        pick(PROFILE, c.profile as usize);
+        pick(STARTUP, c.startup as usize);
+        b.set_on(PURGE, c.purge && c.packages == Packages::Skip);
+        b.set_on(BUILDS, c.builds);
+        b.set_on(INSTALLERS, c.skip_installers);
+        b.set_on(VERIFY, c.verify);
+        b.set_on(AUTO_TEST, self.auto_test.get());
+        b.set_on(AUTO_START, starts);
+        b.get(PURGE).enable(c.packages == Packages::Skip);
+        b.get(BUILDS).enable(c.packages != Packages::Copy);
+        STARTUP.iter().for_each(|id| b.get(*id).enable(starts));
+        for (i, id) in (TRAY_FIRST..).take(TRAY_ITEMS.len()).enumerate() {
+            b.set_on(id, c.tray_menu >> i & 1 == 1);
+        }
+        for (id, _) in PAGES {
+            b.set_on(id, id == self.page.get());
+        }
+        for (id, d) in (DISK_FIRST..).zip(self.disks.borrow().iter()) {
+            let (label, free) = match d.state {
+                DiskState::Waiting => ("Na fila", false),
+                DiskState::Testing => ("Testando…", false),
+                _ => ("Testar", true),
+            };
+            b.get(id).set_label(label, "");
+            b.get(id).enable(free);
+        }
+        let any = !self.sources.borrow().is_empty();
+        let ready = any && self.destination().is_some();
+        b.get(COPY).enable(ready);
+        b.get(MOVE).enable(ready);
+        b.get(CLEAR).enable(any);
+        win::invalidate(self.hwnd.get());
+    }
+    /// Caminhos colados costumam vir entre aspas.
+    fn destination(&self) -> Option<PathBuf> {
+        let text = win::text(self.dest.get());
+        let text = text.trim_matches(|c: char| c.is_whitespace() || c == '"');
+        // "D:" sozinho seria a pasta atual do disco D.
+        let root = if text.len() == 2 && text.ends_with(':') { "\\" } else { "" };
+        (!text.is_empty()).then(|| format!("{text}{root}").into())
+    }
+
+    // ------------------------------------------------------------ montagem
+
+    fn rows(&self) -> Vec<Row> {
+        let row = |title: &str, sub: &str, ids: &[u16]| Row {
+            title: title.into(),
+            sub: sub.into(),
+            ids: ids.to_vec(),
+        };
+        let mut rows = vec![
+            row("Pastas de pacotes", "node_modules, .venv, vendor e similares", &PACKAGES),
+            row(
+                "Ao mover, excluir os pacotes da origem",
+                "Exclusão definitiva dos que ficaram de fora, só se tudo der certo",
+                &[PURGE],
+            ),
+            row(
+                "Tratar compilados como pacotes",
+                "target, dist, build, bin/obj e .next, só ao lado do arquivo do projeto",
+                &[BUILDS],
+            ),
+            row("Arquivos repetidos", "Se vinculados, editar um altera os outros", &DEDUP),
+            row("Deixar de fora", "Instaladores (.msi, setup.exe) e outros nomes ou curingas", &[INSTALLERS]),
+            row("Conferir depois de copiar", "Relê o destino e compara. Mover sempre confere", &[VERIFY]),
+            row("Desempenho", "Quanto do processador e da memória a cópia pode usar", &PROFILE),
+            row(
+                "Testar os discos novos",
+                "Mede a leitura em segundo plano ao copiar. Não grava nada no disco",
+                &[AUTO_TEST],
+            ),
+        ];
+        rows.extend((DISK_FIRST..).zip(self.disks.borrow().iter()).map(|(id, d)| {
+            let name = d.disk.info.identity.as_ref().map_or("", |i| &i.name);
+            let places: Vec<String> = d.disk.volumes.iter().map(|v| v.display().to_string()).collect();
+            Row {
+                title: format!("{}  ·  {name}", places.join(" ")),
+                sub: format!("{}  ·  {}", disk(d.disk.info.kind), d.state.describe()),
+                ids: vec![id],
+            }
+        }));
+        rows.extend([
+            row("Iniciar com o Windows", "Fica pronto na bandeja desde o login", &[AUTO_START]),
+            row(
+                "Ao iniciar com o Windows, abrir",
+                "Pelo ícone do programa, a janela sempre aparece",
+                &STARTUP,
+            ),
+        ]);
+        rows
+    }
+    /// Largura de um controle da página Opções.
+    fn control_width(&self, id: u16) -> i32 {
+        let b = self.buttons.get(id);
+        if b.look == Look::Switch { s(44) } else { b.width() }
+    }
+    /// Posiciona os controles conforme a página aberta.
+    pub fn layout(&self) {
+        let hwnd = self.hwnd.get();
+        if hwnd.is_null() {
+            return;
+        }
+        use_dpi(hwnd);
+        let (b, page) = (&self.buttons, self.page.get());
+        let r = win::client(hwnd);
+        let (w, h) = (r.right, r.bottom);
+        let (side, bar, button) = (s(SIDE_WIDTH), s(BAR), s(32));
+        let (left, right) = (side + s(PAD), w - s(PAD));
+        let mut y = bar + s(14);
+        for (id, _) in PAGES {
+            b.place(id, s(8), y, side - s(16), s(34), true);
+            y += s(36);
+        }
+
+        // Nova cópia
+        let on = page == PAGE_COPY;
+        let drop_area = rect(left, bar + s(66), right, bar + s(216));
+        self.drop_area.set(drop_area);
+        let (mut x, mut y) = (left, drop_area.bottom + s(10));
+        for id in [FILES, FOLDERS, PASTE, CLEAR] {
+            let bw = b.get(id).width();
+            b.place(id, x, y, bw, button, on);
+            x += bw + s(6);
+        }
+        y += s(74);
+        let pick = b.get(DEST_PICK).width();
+        let dest = rect(left, y, right - pick - s(8), y + button);
+        self.dest_area.set(dest);
+        b.place(DEST_PICK, right - pick, y, pick, button, on);
+        let edit = s(20);
+        let inside = dest.right - dest.left - s(20);
+        win::place(self.dest.get(), left + s(10), y + (button - edit) / 2, inside, edit, on);
+        y += s(56);
+        b.place(COPY, left, y, s(130), s(38), on);
+        b.place(MOVE, left + s(138), y, s(130), s(38), on);
+
+        // Limpar pacotes
+        let on = page == PAGE_CLEAN;
+        b.place(CLEAN_PICK, left, bar + s(150), b.get(CLEAN_PICK).width(), s(38), on);
+        let report = b.get(REPORT).width();
+        let on = (on || page == PAGE_COPY) && app().last().is_some_and(|l| l.has_report());
+        b.place(REPORT, right - report, h - s(56), report, button, on);
+
+        // Opções
+        let on = page == PAGE_OPTIONS;
+        let (rows, top, row) = (self.rows(), bar + s(60), s(ROW));
+        self.content.set(rows.len() as i32 * row + s(60));
+        self.scroll.set(self.scroll.get().clamp(0, (self.content.get() - (h - top)).max(0)));
+        let mut y = top - self.scroll.get();
+        self.exclude_area.set(None);
+        for item in &rows {
+            let show = on && y + s(14) >= top && y + row <= h;
+            let middle = y + (row - s(30)) / 2;
+            let mut x = right;
+            for id in item.ids.iter().rev() {
+                let bw = self.control_width(*id);
+                x -= bw;
+                b.place(*id, x, middle, bw, s(30), show);
+            }
+            if item.ids[0] == INSTALLERS {
+                let area = rect(x - s(162), middle, x - s(12), middle + s(30));
+                self.exclude_area.set(show.then_some(area));
+                win::place(self.exclude.get(), area.left + s(8), middle + s(5), s(134), edit, show);
+            }
+            y += row;
+        }
+        for id in (DISK_FIRST..).take(DISKS_MAX).skip(self.disks.borrow().len()) {
+            win::show(b.get(id).hwnd, SW_HIDE);
+        }
+        let show = on && y + s(14) + button <= h;
+        b.place(RESET, left, y + s(14), b.get(RESET).width(), button, show);
+
+        // Menu da bandeja
+        let mut y = bar + s(108);
+        for id in (TRAY_FIRST..).take(TRAY_ITEMS.len()) {
+            b.place(id, left, y, s(420), s(30), page == PAGE_TRAY);
+            y += s(36);
+        }
+        win::invalidate(hwnd);
+    }
+
+    // ------------------------------------------------------------ desenho
+
+    /// Desenha o que não é controle.
+    fn paint(&self, c: &Canvas, r: RECT) {
+        let (side, top) = (s(SIDE_WIDTH), s(BAR));
+        let (left, right) = (side + s(PAD), r.right - s(PAD));
+        let page = self.page.get();
+        let busy = rect(left, r.bottom - s(56), right - s(150), r.bottom - s(24));
+        match page {
+            PAGE_COPY => {
+                self.paint_copy(c, left, right);
+                c.text(&app().busy_text(), busy, Font::Text, MUTED, LEFT);
+            }
+            PAGE_CLEAN => {
+                let help = "Escolha uma pasta para localizar node_modules, .venv, __pycache__, vendor e \
+                            similares dentro dela. Você vê a lista e o tamanho antes de confirmar a exclusão.";
+                c.text(help, rect(left, top + s(52), right, top + s(100)), Font::Text, MUTED, WRAP);
+                c.text(&app().busy_text(), busy, Font::Text, MUTED, LEFT);
+            }
+            PAGE_OPTIONS => self.paint_options(c, r, left, right),
+            _ => {
+                let help = "Escolha o que aparece ao clicar com o botão direito no ícone ao lado do relógio.";
+                c.text(help, rect(left, top + s(52), right, top + s(82)), Font::Text, MUTED, LEFT);
+            }
+        }
+        let title = PAGES.iter().find(|p| p.0 == page).map_or("", |p| p.1);
+        c.text(title, rect(left, top + s(16), right, top + s(48)), Font::Head, INK, LEFT);
+        c.fill(rect(0, top, side, r.bottom), SIDE);
+        c.fill(rect(side - 1, top, side, r.bottom), LINE);
+        self.frame.draw(self.hwnd.get(), c, r, "BeCopy");
+    }
+    fn paint_copy(&self, c: &Canvas, left: i32, right: i32) {
+        const SHOWN: usize = 6;
+        let area = self.drop_area.get();
+        c.round(area, s(8), FIELD, None);
+        c.outline(area, EDGE, s(1).max(1), true);
+        let sources = self.sources.borrow();
+        if sources.is_empty() {
+            let above = RECT { bottom: area.bottom - s(22), ..area };
+            c.text("Arraste arquivos e pastas para cá", above, Font::Text, INK, CENTER);
+            let below = RECT { top: area.top + s(24), ..area };
+            c.text("ou use os botões abaixo", below, Font::Small, MUTED, CENTER);
+        }
+        let line = |i: usize| {
+            let y = area.top + s(10) + s(22) * i as i32;
+            rect(area.left + s(14), y, area.right - s(14), y + s(22))
+        };
+        let shown = if sources.len() > SHOWN { SHOWN - 1 } else { sources.len() };
+        for (i, p) in sources[..shown].iter().enumerate() {
+            c.text(&p.display().to_string(), line(i), Font::Text, INK, LEFT);
+        }
+        if shown < sources.len() {
+            let more = plural((sources.len() - shown) as u64, "item", "itens");
+            c.text(&format!("e mais {more}"), line(shown), Font::Text, MUTED, LEFT);
+        }
+        let dest = self.dest_area.get();
+        c.text("Destino", rect(left, dest.top - s(26), right, dest.top - s(2)), Font::Small, MUTED, LEFT);
+        c.round(dest, s(6), FIELD, Some(LINE));
+        let settings = app().settings();
+        let packages = ["pergunta antes", "ficam de fora", "copia tudo"][settings.packages as usize];
+        let twins = ["copia todos", "vincula", "copia só um"][settings.dedup as usize];
+        for (y, t) in [(24, format!("Pacotes: {packages}")), (42, format!("Repetidos: {twins}"))] {
+            let y = dest.bottom + s(y);
+            c.text(&t, rect(left + s(290), y, right, y + s(19)), Font::Small, MUTED, LEFT);
+        }
+    }
+    fn paint_options(&self, c: &Canvas, r: RECT, left: i32, right: i32) {
+        let (top, row) = (s(BAR) + s(60), s(ROW));
+        c.clipped(rect(s(SIDE_WIDTH), top - s(4), r.right, r.bottom), || {
+            let mut y = top - self.scroll.get();
+            for item in self.rows() {
+                let mut used: i32 = item.ids.iter().map(|id| self.control_width(*id)).sum();
+                if item.ids[0] == INSTALLERS {
+                    used += s(170);
+                }
+                let edge = right - used - s(12);
+                // O botão de um disco em teste fica desligado, mas a linha continua valendo.
+                let live = item.ids[0] >= DISK_FIRST || self.buttons.get(item.ids[0]).enabled();
+                let ink = if live { INK } else { OFF };
+                c.text(&item.title, rect(left, y + s(7), edge, y + s(28)), Font::Text, ink, LEFT);
+                c.text(&item.sub, rect(left, y + s(27), edge, y + s(46)), Font::Small, MUTED, LEFT);
+                c.fill(rect(left, y + row - 1, right, y + row), LINE);
+                y += row;
+            }
+        });
+        if let Some(area) = self.exclude_area.get() {
+            c.round(area, s(6), FIELD, Some(LINE));
+        }
+        let (view, content) = (r.bottom - top, self.content.get());
+        if content > view {
+            let h = s(30).max(view * view / content);
+            let y = top + (view - h) * self.scroll.get() / (content - view);
+            c.round(rect(r.right - s(9), y, r.right - s(4), y + h), s(2), EDGE, None);
+        }
+    }
+
+    // ------------------------------------------------------------ discos
+
+    /// Lista os discos em outra thread: um HD parado pode demorar segundos para responder.
+    fn list_disks(&self) {
+        let testing = self.disks.borrow().iter().any(|d| d.state.busy());
+        if !testing && !self.listing.replace(true) {
+            app::in_background(|| DiskNews::Listed(disks::connected()));
+        }
+    }
+    pub fn disk_news(&self, news: DiskNews) {
+        match news {
+            DiskNews::Listed(found) => {
+                self.listing.set(false);
+                let catalog =
+                    Catalog::default_path().and_then(|p| Catalog::load(&p).ok()).unwrap_or_default();
+                self.auto_test.set(catalog.auto_test);
+                let rows = found.into_iter().take(DISKS_MAX).map(|disk| {
+                    let state = catalog.get(&disk.info).map_or(DiskState::Unknown, |k| {
+                        let days = k.tested.elapsed().map_or(0, |t| t.as_secs() / 86_400);
+                        DiskState::Known(k.speed, days)
+                    });
+                    DiskRow { disk, state }
+                });
+                *self.disks.borrow_mut() = rows.collect();
+            }
+            DiskNews::Tested(key, speed) => {
+                for d in self.disks.borrow_mut().iter_mut().filter(|d| d.key() == Some(&key)) {
+                    d.state = speed.map_or(DiskState::Failed, |s| DiskState::Known(s, 0));
+                }
+                self.test_next();
+            }
+        }
+        self.refresh();
+    }
+    /// Testa um disco por vez, para um não atrapalhar a medida do outro.
+    fn test_next(&self) {
+        let mut all = self.disks.borrow_mut();
+        if all.iter().any(|d| matches!(d.state, DiskState::Testing)) {
+            return;
+        }
+        let Some(d) = all.iter_mut().find(|d| matches!(d.state, DiskState::Waiting)) else { return };
+        d.state = DiskState::Testing;
+        let (disk, key) = (d.disk.clone(), d.key().cloned().unwrap_or_default());
+        app::in_background(move || {
+            let speed = becopy::measure(&disk.volumes, &AtomicBool::new(false));
+            if let (Some(s), Some(path)) = (speed, Catalog::default_path()) {
+                // Sem conseguir gravar, a medida ainda aparece na tela e o disco será testado depois.
+                let _ = Catalog::update(&path, |c| c.put(&disk.info, s));
+            }
+            DiskNews::Tested(key, speed)
+        });
+    }
+    fn set_auto_test(&self, on: bool) {
+        let saved = Catalog::default_path().map(|p| Catalog::update(&p, |c| c.auto_test = on));
+        if matches!(saved, Some(Ok(()))) {
+            self.auto_test.set(on);
+        }
+    }
+
+    // ------------------------------------------------------------ mensagens
+
+    pub fn message(&self, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if let Some(r) = self.frame.message(h, m, w, l) {
+            return r;
+        }
+        match m {
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                paint(h, |c, r| self.paint(c, r));
+                return 0;
+            }
+            WM_DRAWITEM => {
+                use_dpi(h);
+                if self.buttons.draw(l) {
+                    return 1;
+                }
+            }
+            WM_CTLCOLOREDIT => return field_colors(w as _),
+            WM_COMMAND => {
+                let (id, event) = (w as u16, (w >> 16) as u32);
+                if event == EN_CHANGE && !self.hwnd.get().is_null() {
+                    match id {
+                        DEST => self.sync(),
+                        EXCLUDE => {
+                            let text = win::text(self.exclude.get());
+                            app().change(|c| c.exclude = text);
+                        }
+                        _ => {}
+                    }
+                } else if let Some(id) = self.buttons.clicked(w) {
+                    self.command(id);
+                }
+                return 0;
+            }
+            WM_SIZE => {
+                if w as u32 != SIZE_MINIMIZED {
+                    self.layout();
+                }
+                return 0;
+            }
+            WM_MOUSEWHEEL => {
+                if self.page.get() == PAGE_OPTIONS {
+                    let notches = i32::from((w >> 16) as i16);
+                    self.scroll.set(self.scroll.get() - notches * s(ROW) / WHEEL_DELTA as i32);
+                    self.layout();
+                }
+                return 0;
+            }
+            WM_GETMINMAXINFO => {
+                use_dpi(h);
+                // SAFETY: nesta mensagem, `l` aponta para esta estrutura.
+                unsafe { (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: s(860), y: s(560) } };
+                return 0;
+            }
+            WM_DPICHANGED => {
+                app::apply_dpi(h, l);
+                for e in [self.dest.get(), self.exclude.get()] {
+                    let old = win::send(e, WM_GETFONT, 0, 0) as win::HFONT;
+                    win::set_font(e, new_font(14, 400));
+                    delete_font(old);
+                }
+                self.layout();
+                return 0;
+            }
+            WM_DROPFILES => {
+                self.dropped(w);
+                return 0;
+            }
+            WM_CLOSE => {
+                win::show(h, SW_HIDE);
+                app().tray_notice();
+                return 0;
+            }
+            _ => {}
+        }
+        win::default_proc(h, m, w, l)
+    }
+    /// Arquivos arrastados para a janela. Uma pasta solta sobre "Destino" vira o destino.
+    fn dropped(&self, w: WPARAM) {
+        let (files, p) = dialogs::dropped(w);
+        // SAFETY: ponteiro válido.
+        let on_dest = unsafe { PtInRect(&self.dest_area.get(), p) } != 0;
+        if self.page.get() != PAGE_COPY {
+            self.set_page(PAGE_COPY);
+            self.layout();
+        } else if let [folder] = &files[..]
+            && on_dest
+            && folder.is_dir()
+        {
+            return win::set_text(self.dest.get(), folder);
+        }
+        self.add_sources(files);
+        win::to_front(self.hwnd.get());
+    }
+    /// Trata o clique em um botão. O menu da bandeja usa os mesmos identificadores.
+    pub fn command(&self, id: u16) {
+        let h = self.hwnd.get();
+        let change = |f: &dyn Fn(&mut Settings)| app().change(|c| f(c));
+        match id {
+            PAGE_COPY..=PAGE_TRAY => {
+                self.set_page(id);
+                self.layout();
+            }
+            CLEAN_PICK => {
+                let roots = dialogs::browse(h, true, true);
+                if !roots.is_empty() {
+                    app().clean(roots);
+                }
+            }
+            FILES => self.add_sources(dialogs::browse(h, false, true)),
+            FOLDERS => self.add_sources(dialogs::browse(h, true, true)),
+            PASTE => match dialogs::clipboard_files(app().hub()) {
+                Some((files, _)) => self.add_sources(files),
+                None => {
+                    let msg = "Não há arquivos copiados. Selecione os arquivos no Explorer, use Ctrl+C e \
+                               tente de novo.";
+                    win::message_box(h, msg, MB_ICONINFORMATION);
+                }
+            },
+            CLEAR => self.sources.borrow_mut().clear(),
+            DEST_PICK => {
+                if let Some(p) = dialogs::browse(h, true, false).first() {
+                    win::set_text(self.dest.get(), p);
+                }
+            }
+            COPY | MOVE => {
+                let sources = std::mem::take(&mut *self.sources.borrow_mut());
+                if let Some(dest) = self.destination()
+                    && !sources.is_empty()
+                {
+                    app().copy(sources, dest, id == MOVE, false);
+                }
+            }
+            REPORT => {
+                if let Some(l) = app().last() {
+                    l.show(true);
+                }
+            }
+            PURGE => change(&|c| c.purge = !c.purge),
+            BUILDS => change(&|c| c.builds = !c.builds),
+            INSTALLERS => change(&|c| c.skip_installers = !c.skip_installers),
+            VERIFY => change(&|c| c.verify = !c.verify),
+            AUTO_START => win::set_runs_at_startup(!win::runs_at_startup()),
+            AUTO_TEST => self.set_auto_test(!self.auto_test.get()),
+            RESET => self.reset(),
+            _ => self.choose(id),
+        }
+        self.sync();
+    }
+    /// Botões que fazem parte de um grupo.
+    fn choose(&self, id: u16) {
+        let at = |ids: [u16; 3]| ids.iter().position(|x| *x == id);
+        if let Some(i) = at(PACKAGES) {
+            app().change(|c| c.packages = [Packages::Ask, Packages::Skip, Packages::Copy][i]);
+        } else if let Some(i) = at(DEDUP) {
+            app().change(|c| c.dedup = [Dedup::Off, Dedup::Link, Dedup::Skip][i]);
+        } else if let Some(i) = at(PROFILE) {
+            let profile = [Profile::Light, Profile::Auto, Profile::Max][i];
+            app().change(|c| c.profile = profile);
+            app().windows().iter().filter(|w| w.active()).for_each(|w| w.set_profile(profile));
+        } else if let Some(i) = at(STARTUP) {
+            app().change(|c| c.startup = [Startup::Tray, Startup::Minimized, Startup::Window][i]);
+        } else if let Some(i) = id.checked_sub(DISK_FIRST).map(usize::from) {
+            if let Some(d) = self.disks.borrow_mut().get_mut(i) {
+                d.state = DiskState::Waiting;
+            }
+            self.test_next();
+            self.refresh();
+        } else if let Some(i) = id.checked_sub(TRAY_FIRST) {
+            app().change(|c| c.tray_menu ^= 1 << i);
+        }
+    }
+    fn reset(&self) {
+        let ask = "Voltar todas as opções ao padrão?";
+        if win::message_box(self.hwnd.get(), ask, MB_YESNO | MB_ICONQUESTION) == IDYES {
+            // O aviso da bandeja não é uma opção: quem já viu não precisa ver de novo.
+            app().change(|c| *c = Settings { tray_notice: c.tray_notice, ..Settings::default() });
+            win::set_text(self.exclude.get(), "");
+            win::set_runs_at_startup(false);
+            self.set_auto_test(true);
+        }
+    }
+    /// Pedido de limpeza, para a janela e para a linha de comando.
+    pub fn clean_request(roots: Vec<PathBuf>) -> Request {
+        Request::Clean { roots, builds: app().settings().builds }
+    }
+}
+impl DiskRow {
+    fn key(&self) -> Option<&String> {
+        self.disk.info.identity.as_ref().map(|i| &i.key)
+    }
+}
+impl DiskState {
+    fn busy(self) -> bool {
+        matches!(self, DiskState::Waiting | DiskState::Testing)
+    }
+    fn describe(self) -> String {
+        match self {
+            DiskState::Unknown => "ainda não testado".into(),
+            DiskState::Waiting => "esperando a vez".into(),
+            DiskState::Testing => "medindo a leitura, leva poucos segundos".into(),
+            DiskState::Failed => "não deu para testar: faltam uns 256 MB em arquivos legíveis".into(),
+            DiskState::Known(s, days) => {
+                let age =
+                    if days == 0 { "hoje".into() } else { format!("há {}", plural(days, "dia", "dias")) };
+                let threads = plural(s.threads as u64, "thread", "threads");
+                format!("{}/s em sequência, rende até {threads}, testado {age}", bytes(s.sequential))
+            }
+        }
+    }
+}

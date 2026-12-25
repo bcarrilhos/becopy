@@ -128,8 +128,12 @@ impl Tuner {
 
     /// Chamada a cada quarto de segundo com a velocidade medida. Devolve o novo número de threads.
     pub fn tick(&mut self, now: usize, cap: usize, p: Profile, bytes: f64, files: f64) -> usize {
-        self.read_cpu(platform::cpu_times());
         self.step(now, cap, p, bytes, files, platform::memory())
+    }
+    /// Uso de CPU da máquina, em porcentagem. Chamada a cada medição, antes de `tick`.
+    pub fn cpu(&mut self) -> u8 {
+        self.read_cpu(platform::cpu_times());
+        self.cpu_usage.round() as u8
     }
     fn read_cpu(&mut self, new: Option<CpuTimes>) {
         if let (Some(a), Some(b)) = (self.cpu, new) {

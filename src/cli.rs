@@ -1,6 +1,7 @@
 //! Opções da linha de comando e formatação dos textos.
 
-use becopy::{Dedup, Disk, Options, Policy, Profile, Snapshot, Speed};
+pub use becopy::text::{bytes, disk, plural};
+use becopy::{Dedup, Options, Policy, Profile, Snapshot, Speed};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -178,34 +179,6 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
 
 // ---------------------------------------------------------------- textos
 
-/// Tamanho legível com vírgula decimal: "1,37 GB".
-pub fn bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let (mut v, mut i) = (n as f64, 0);
-    while v >= 1000.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    let digits = match v {
-        _ if i == 0 => 0,
-        v if v >= 100.0 => 0,
-        v if v >= 10.0 => 1,
-        _ => 2,
-    };
-    format!("{v:.digits$} {}", UNITS[i]).replace('.', ",")
-}
-/// Número com ponto de milhar e a palavra no singular ou no plural.
-pub fn plural(n: u64, one: &str, many: &str) -> String {
-    let digits = n.to_string();
-    let mut s = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            s.push('.');
-        }
-        s.push(c);
-    }
-    format!("{s} {}", if n == 1 { one } else { many })
-}
 pub fn duration(seconds: f64) -> String {
     let s = seconds.round() as u64;
     match s {
@@ -238,14 +211,6 @@ pub fn speed(s: &Speed) -> String {
     let threads = plural(s.threads as u64, "thread", "threads");
     let reads = plural(s.reads, "leitura pequena", "leituras pequenas");
     format!("{}/s em sequência, {reads} por segundo, rende até {threads}", bytes(s.sequential))
-}
-pub fn disk(d: Disk) -> &'static str {
-    match d {
-        Disk::Ssd => "SSD",
-        Disk::Hdd => "HD",
-        Disk::Usb => "USB",
-        Disk::Net => "rede",
-    }
 }
 /// Linha de andamento. Cabe em 80 colunas, para o `\r` sempre voltar ao começo dela.
 pub fn progress(s: &Snapshot, verify: bool) -> String {
@@ -325,9 +290,6 @@ mod tests {
 
     #[test]
     fn texts() {
-        assert_eq!(bytes(1_470_000_000), "1,37 GB");
-        assert_eq!(bytes(5), "5 B");
-        assert_eq!(plural(1234567, "x", "arquivos"), "1.234.567 arquivos");
         assert_eq!(duration(75.0), "1 min 15 s");
         assert_eq!([3.0, 42.0, 1990.0, 7300.0].map(rough), ["pouco", "40 s", "33 min", "2 h 00 min"]);
     }

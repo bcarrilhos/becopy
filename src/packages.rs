@@ -1,6 +1,7 @@
 //! Pastas de pacotes: reconhecer, medir e excluir.
 
 use crate::paths::{matches, same_name};
+use crate::plan::Found;
 use crate::platform;
 use std::ffi::OsStr;
 use std::fs;
@@ -124,6 +125,10 @@ pub struct Package {
 
 /// Localiza as pastas de pacotes dentro de `root` e mede o tamanho. Não altera nada.
 pub fn find(root: &Path, builds: bool, cancel: &AtomicBool) -> Vec<Package> {
+    find_counting(root, builds, cancel, &Found::default())
+}
+/// Como [`find`], somando em `count` os arquivos dos pacotes que vai encontrando.
+pub(crate) fn find_counting(root: &Path, builds: bool, cancel: &AtomicBool, count: &Found) -> Vec<Package> {
     let mut found = Vec::new();
     let mut queue = vec![root.to_path_buf()];
     while let Some(dir) = queue.pop() {
@@ -132,6 +137,7 @@ pub fn find(root: &Path, builds: bool, cancel: &AtomicBool) -> Vec<Package> {
         }
         if classify(&dir).is_some_and(|c| c == Deps || builds) {
             let (files, bytes) = measure(&dir, cancel);
+            count.add(files, bytes);
             found.push(Package { path: dir, files, bytes });
         } else {
             queue.extend(subdirs(&dir));
@@ -145,7 +151,7 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect()
 }
-fn measure(top: &Path, cancel: &AtomicBool) -> (u64, u64) {
+pub(crate) fn measure(top: &Path, cancel: &AtomicBool) -> (u64, u64) {
     let (mut files, mut bytes) = (0, 0);
     let mut queue = vec![top.to_path_buf()];
     while let Some(dir) = queue.pop() {

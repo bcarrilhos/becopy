@@ -6,6 +6,8 @@
 //! 2. Quem chama olha o plano (conflitos, pacotes, espaço) e decide se segue.
 //! 3. [`Job::start`] executa o plano em threads próprias e publica [`Snapshot`].
 //!
+//! [`operation::Operation`] junta os três passos e faz as perguntas do meio. É o que a janela usa.
+//!
 //! Regras que o código não pode quebrar:
 //!
 //! 1. Um arquivo existente só é substituído quando o novo está completo (temporário + rename).
@@ -18,15 +20,18 @@ pub mod disks;
 mod error;
 mod eta;
 mod job;
+pub mod operation;
 mod options;
 pub mod packages;
 mod paths;
 mod plan;
 pub mod platform;
 mod probe;
+pub mod settings;
+pub mod text;
 mod tuner;
 
-pub use job::{Job, Snapshot};
+pub use job::{Job, Sample, Snapshot};
 pub use options::{Dedup, Disk, Options, Policy, Profile};
-pub use plan::{Issue, Kind, Plan};
+pub use plan::{Found, Issue, Kind, Plan};
 pub use probe::{Speed, measure};

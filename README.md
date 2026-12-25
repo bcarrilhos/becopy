@@ -2,9 +2,9 @@
 
 Copiador de arquivos multithread em Rust, para Windows, Linux e Redox OS. Ajusta o número de threads à máquina, evita copiar o mesmo conteúdo duas vezes.
 
-![Cópia em andamento no terminal](docs/images/progress.png)
+![Cópia em andamento na janela](docs/images/window-progress.png)
 
-> **Em desenvolvimento.** O programa de terminal já funciona no Windows e no Linux. A janela e a integração com o Explorer ainda não existem, e o Redox OS só foi verificado na compilação.
+> **Em desenvolvimento.** O terminal já funciona no Windows e no Linux, e a janela, no Windows. A integração com o Explorer ainda não existe, e o Redox OS só foi verificado na compilação.
 
 ## O que faz
 
@@ -24,7 +24,7 @@ O motor de cópia é o mesmo em todos os sistemas. O que muda é a integração 
 
 | Sistema | Hoje | Previsto |
 |---|---|---|
-| Windows 10 (1607 ou mais novo) e 11, 64 bits | Terminal | Janela e integração com o Explorer |
+| Windows 10 (1607 ou mais novo) e 11, 64 bits | Janela e terminal | Integração com o Explorer |
 | Linux, 64 bits | Terminal | Janela |
 | Redox OS | Compila, ainda não testado | Terminal, depois janela |
 
@@ -32,11 +32,27 @@ O vínculo de arquivos repetidos depende de o sistema de arquivos aceitar hardli
 
 ## Instalar
 
-Baixe em [Releases](https://github.com/bcarrilhos/becopy/releases) o ZIP para Windows ou o `.tar.gz` para Linux. Cada um traz um executável único, que roda sem instalar nada. Se preferir, [compile você mesmo](#compilar).
+Baixe em [Releases](https://github.com/bcarrilhos/becopy/releases) o ZIP para Windows ou o `.tar.gz` para Linux. No ZIP, `becopy-gui.exe` é o programa com janela e `becopy.exe`, o de terminal. Nenhum precisa de instalação. Se preferir, [compile você mesmo](#compilar).
 
-No Windows, o executável ainda não tem assinatura digital, então o SmartScreen deve avisar na primeira vez.
+No Windows, os executáveis ainda não têm assinatura digital, então o SmartScreen deve avisar na primeira vez.
 
-## Usar
+## Usar a janela
+
+Arraste arquivos e pastas para a janela, escolha o destino e clique em Copiar ou Mover. Cada operação abre a própria janela, com gráfico de velocidade, pausa e cancelamento. Fechada a janela principal, o programa continua na bandeja, ao lado do relógio.
+
+![Janela principal](docs/images/window-main.png)
+
+Se houver pacotes ou arquivos que já existem no destino, ele pergunta antes de copiar:
+
+![Pergunta sobre os pacotes encontrados](docs/images/window-packages.png)
+
+O que falhar aparece em um relatório, que pode ser salvo em CSV, e dá para tentar de novo só essa parte. As Opções guardam as preferências e testam a velocidade dos discos:
+
+![Opções](docs/images/window-options.png)
+
+## Usar no terminal
+
+![Cópia em andamento no terminal](docs/images/progress.png)
 
 ```
 becopy ORIGEM [ORIGEM...] DESTINO [opções]
@@ -110,7 +126,7 @@ Estas regras o código não pode quebrar:
 Com o [Rust](https://rustup.rs) 1.89 ou mais novo:
 
 ```bash
-cargo build --release   # target/release/becopy
+cargo build --release   # target/release/becopy e, no Windows, becopy-gui.exe
 cargo test --release
 ```
 
@@ -121,11 +137,14 @@ cargo test --release
 | `src/tuner.rs` | Decide quantas threads usar |
 | `src/probe.rs` | Mede a velocidade de leitura de um disco |
 | `src/disks.rs` | Guarda as medidas e testa discos novos em segundo plano |
+| `src/operation.rs` | Junta leitura, perguntas e cópia, para a janela |
+| `src/settings.rs` | Preferências da janela |
 | `src/eta.rs` | Calcula o tempo que falta |
 | `src/packages.rs` | Reconhece, mede e exclui pastas de pacotes |
 | `src/platform/` | O que muda entre Windows, Linux e Redox OS |
 | `src/main.rs`, `src/cli.rs` | Programa de terminal |
-| `tests/copy.rs` | Testes de ponta a ponta |
+| `src/gui/` | Janela do Windows |
+| `tests/` | Testes de ponta a ponta |
 
 ## Contribuir
 

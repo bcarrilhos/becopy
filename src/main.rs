@@ -97,7 +97,7 @@ fn copy(mut c: Copy) -> bool {
         println!("{} no destino", cli::plural(plan.conflict_count() as u64, "já existe", "já existem"));
     }
 
-    let mut job = Job::start(plan);
+    let job = Job::start(plan);
     let screen = stdout().is_terminal();
     let mut notice = None;
     let mut peak = 0;
