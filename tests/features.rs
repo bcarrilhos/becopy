@@ -337,7 +337,8 @@ impl Drive {
         let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let drive = if cfg!(windows) {
             let letter = ('P'..='Y').rev().find(|c| !Path::new(&format!("{c}:\\")).exists())?;
-            let target = t.path("disk");
+            // Se `target` estiver em outro volume que a pasta temporária, mover também copia.
+            let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join(t.0.file_name()?);
             Drive { root: format!("{letter}:\\").into(), target, _turn }
         } else {
             let target = PathBuf::from(format!("/dev/shm/{}", t.0.file_name()?.to_str()?));
@@ -382,6 +383,11 @@ fn unplugged_in_the_middle(from_drive: bool, move_files: bool) {
         fs::write(p, data(i)).unwrap();
     }
     let dest = if from_drive { t.path("out") } else { d.root.join("out") };
+    if move_files && fs::hard_link(src.join("p0/f0.bin"), d.root.join("probe")).is_ok() {
+        // No mesmo volume, mover só renomeia e acaba antes da queda: não haveria o que testar.
+        assert!(std::env::var_os("CI").is_none(), "o teste precisa de dois volumes");
+        return;
+    }
     let g = start(Options {
         sources: vec![src.clone()],
         dest: dest.clone(),
