@@ -37,15 +37,16 @@ def wait(cls, test=lambda t: True, limit=60):
     end = time.time() + limit
     while time.time() < end:
         for h in windows(cls):
-            if test(title(h)): return h
+            if test(h): return h
         time.sleep(0.03)
-    print("NÃO APARECEU", cls, [title(h) for h in windows(cls)]); shot("falha"); raise SystemExit(1)
+    print("NÃO APARECEU", cls, [(title(h), rect(h)) for h in windows(cls)]); shot("falha"); raise SystemExit(1)
 def rect(h):
     r = w.RECT(); u.GetWindowRect(w.HWND(h), ctypes.byref(r)); return r.left, r.top, r.right, r.bottom
 def place(h, x, y):
     u.SetWindowPos(h, None, x, y, 0, 0, 0x0001 | 0x0004); time.sleep(0.3)
 def click(h, x, y, **k):
     a, b, *_ = rect(h); ui.click(a + x, b + y, **k)
+def tall(n): return lambda h: abs(rect(h)[3] - rect(h)[1] - n) < 12
 def shot(name, h=None, away=True):
     if away: ui.moveTo(1900, 1000); time.sleep(0.25)
     im = ImageGrab.grab(rect(h) if h else None)
@@ -85,22 +86,22 @@ print("livre:", {d: shutil.disk_usage(d).free // 10**9 for d in ("C:\\", "D:\\")
 make()
 subprocess.Popen([GUI, r"C:\Fotos", r"C:\Projetos"])
 m = wait("becopy-main"); time.sleep(1); place(m, 200, 100)
-for name, y in (("history", 108), ("clean-page", 144), ("tools", 180), ("options", 216), ("tray", 252)):
+for name, y in (("history", 108), ("clean", 144), ("tools", 180), ("options", 216), ("tray", 252)):
     click(m, 70, y); time.sleep(0.6); shot("window-" + name, m)
 click(m, 70, 72); time.sleep(0.4)
 click(m, 400, 356); ui.write(DEST, interval=0.02); time.sleep(0.4); ui.press("esc"); time.sleep(0.2)
 click(m, 230, 458); time.sleep(0.3); shot("window-main", m)
 click(m, 280, 415)
-c = wait("becopy-copy", lambda t: "acote" in t); time.sleep(0.5); shot("window-packages", c)
+c = wait("becopy-copy", tall(316)); time.sleep(0.5); shot("window-packages", c)
 click(c, 200, 165)
-c = wait("becopy-copy", lambda t: "lista" in t); time.sleep(0.5)
+c = wait("becopy-copy", tall(494)); time.sleep(0.5)
 click(c, 120, 190); ui.keyDown("shift"); click(c, 120, 240); ui.keyUp("shift"); ui.press("delete")
 time.sleep(0.4); shot("window-review", c)
 click(c, 330, 461)
-pct = lambda n: lambda t: (g := re.match(r"(\d+)%", t)) and int(g[1]) >= n
+pct = lambda n: lambda h: (g := re.match(r"(\d+)%", title(h))) and int(g[1]) >= n
 c = wait("becopy-copy", pct(3)); place(c, 1200, 100)
 subprocess.run([GUI, "--copy", DEST, r"C:\Documentos"])
-q = wait("becopy-copy", lambda t: "fila" in t.lower()); time.sleep(0.4); shot("window-queue", q)
+q = wait("becopy-copy", tall(174)); time.sleep(0.4); shot("window-queue", q)
 c = wait("becopy-copy", pct(40)); shot("window-progress", c, away=False)
 click(c, 218, 362); time.sleep(0.5); print("andamento:", title(c)); shot("window-files", c)
 time.sleep(4); shot("tela")

@@ -48,6 +48,10 @@ body:
         - Limpar pacotes (node_modules, .venv e similares)
         - Vincular arquivos repetidos
         - Conferir a cópia
+        - Esperar na fila
+        - Continuar depois de uma queda da rede ou do disco
+        - Gerar ou conferir checksums
+        - Excluir com segurança
         - Instalar, atualizar ou desinstalar
         - Outra coisa
     validations:
@@ -74,7 +78,7 @@ body:
     attributes:
       label: Versão do BeCopy
       description: Se você compilou o código, informe o commit.
-      placeholder: "Ex.: 0.1.0"
+      placeholder: "Ex.: 0.2.0"
     validations:
       required: true
   - type: dropdown

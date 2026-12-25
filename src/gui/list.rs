@@ -180,10 +180,14 @@ impl List {
                 // SAFETY: neste aviso, a estrutura é esta.
                 let d = unsafe { &(*(l as *const NMLVCUSTOMDRAW)).nmcd };
                 let answer = match d.dwDrawStage {
-                    CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
+                    CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT,
                     CDDS_ITEMPREPAINT => {
                         self.draw(d.hdc, d.dwItemSpec, cell);
                         CDRF_SKIPDEFAULT
+                    }
+                    CDDS_POSTPAINT => {
+                        self.clear_below(d.hdc);
+                        CDRF_DODEFAULT
                     }
                     _ => CDRF_DODEFAULT,
                 };
@@ -225,6 +229,18 @@ impl List {
                 nothing
             }
             _ => nothing,
+        }
+    }
+    /// Cobre os riscos entre as colunas, que o tema escuro do Windows 11 desenha depois da última linha.
+    fn clear_below(&self, dc: HDC) {
+        let mut r = win::client(self.hwnd);
+        if let Some(last) = self.count().checked_sub(1) {
+            let mut row = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
+            win::send(self.hwnd, LVM_GETITEMRECT, last, &raw mut row as LPARAM);
+            r.top = row.bottom;
+        }
+        if r.top < r.bottom {
+            on_dc(dc, |c| c.fill(r, FIELD));
         }
     }
     fn draw(&self, dc: HDC, row: usize, cell: impl Fn(usize, usize) -> Content) {
