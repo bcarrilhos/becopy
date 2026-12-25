@@ -46,7 +46,7 @@ No Windows, os executáveis ainda não têm assinatura digital, então o SmartSc
 
 ## Usar a janela
 
-Arraste arquivos e pastas para a janela, escolha o destino e clique em Copiar ou Mover. Cada operação abre a própria janela, com gráfico de velocidade, pausa e cancelamento. Fechada a janela principal, o programa continua na bandeja, ao lado do relógio.
+Arraste arquivos e pastas para a janela, escolha o destino e clique em Copiar ou Mover. Para gravar em vários destinos ao mesmo tempo, separe com ponto e vírgula. Cada operação abre a própria janela, com gráfico de velocidade, pausa e cancelamento. Fechada a janela principal, o programa continua na bandeja, ao lado do relógio.
 
 ![Janela principal](docs/images/window-main.png)
 
@@ -134,7 +134,11 @@ becopy erase segredo.txt          # mostra o que seria excluído
 becopy erase segredo.txt --confirm
 ```
 
-Na janela, essas funções ficam em Ferramentas. Em SSD e pendrive, o próprio disco pode guardar cópias antigas que nenhum programa alcança. Para esses, criptografar o disco protege mais.
+Na janela, essas funções ficam em Ferramentas:
+
+![Ferramentas](docs/images/window-tools.png)
+
+Em SSD e pendrive, o próprio disco pode guardar cópias antigas que nenhum programa alcança. Para esses, criptografar o disco protege mais.
 
 ### Testar os discos
 
