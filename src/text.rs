@@ -50,8 +50,10 @@ pub fn duration(seconds: f64) -> String {
 }
 /// Tempo que falta, arredondado: é uma previsão, e segundos exatos só fariam o número piscar.
 pub fn remaining(seconds: f64) -> String {
-    match seconds {
-        s if s < 5.0 => "poucos segundos".into(),
+    if seconds < 5.0 {
+        return "Poucos segundos".into();
+    }
+    let rough = match seconds {
         s if s < 57.5 => plural((s / 5.0).round() as u64 * 5, "segundo", "segundos"),
         s if s < 3570.0 => plural((s / 60.0).round().max(1.0) as u64, "minuto", "minutos"),
         s => {
@@ -59,7 +61,8 @@ pub fn remaining(seconds: f64) -> String {
             let hours = plural(tens / 6, "hora", "horas");
             if tens.is_multiple_of(6) { hours } else { format!("{hours} e {} minutos", tens % 6 * 10) }
         }
-    }
+    };
+    format!("Cerca de {rough}")
 }
 pub fn disk(d: Disk) -> &'static str {
     match d {
@@ -83,7 +86,8 @@ mod tests {
         assert_eq!(duration(75.0), "1 minuto e 15 segundos");
         assert_eq!(duration(120.0), "2 minutos");
         assert_eq!(
-            [42.0, 58.0, 1990.0, 7300.0, 9000.0].map(remaining),
+            [42.0, 58.0, 1990.0, 7300.0, 9000.0]
+                .map(|t| remaining(t).trim_start_matches("Cerca de ").to_string()),
             ["40 segundos", "1 minuto", "33 minutos", "2 horas", "2 horas e 30 minutos"]
         );
     }

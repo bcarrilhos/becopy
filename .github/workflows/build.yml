@@ -59,7 +59,7 @@ jobs:
           mkdir -p "$dir" dist
           cp README.md LICENSE "$dir/"
           if [ "$RUNNER_OS" = Windows ]; then
-            cp target/${{ matrix.target }}/release/becopy.exe "$dir/"
+            cp target/${{ matrix.target }}/release/becopy{,-gui}.exe "$dir/"
             7z a "dist/$dir.zip" "$dir"
           else
             cp target/${{ matrix.target }}/release/becopy "$dir/"
