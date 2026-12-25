@@ -19,6 +19,8 @@ mod buffer;
 pub mod disks;
 mod error;
 mod eta;
+mod files;
+pub mod history;
 mod job;
 pub mod operation;
 mod options;
@@ -31,6 +33,7 @@ pub mod settings;
 pub mod text;
 mod tuner;
 
+pub use files::{FileList, FileState};
 pub use job::{Job, Sample, Snapshot};
 pub use options::{Dedup, Disk, Options, Policy, Profile};
 pub use plan::{Found, Issue, Kind, Plan};

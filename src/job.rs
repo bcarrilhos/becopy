@@ -12,6 +12,7 @@
 use crate::buffer::{Buffer, PAGE};
 use crate::error::{Cause, Failure, Reaction};
 use crate::eta::Eta;
+use crate::files::{FileList, FileState};
 use crate::plan::{Dir, Entry, Issue, Kind, PackageDir, Plan, Root};
 use crate::platform::{self, Attrs, read_full, write_full};
 use crate::tuner::{self, Shape, Tuner};
@@ -89,7 +90,8 @@ pub struct Job {
     main: Mutex<Option<JoinHandle<()>>>,
 }
 impl Job {
-    pub fn start(plan: Plan) -> Job {
+    pub fn start(mut plan: Plan) -> Job {
+        plan.files.iter_mut().enumerate().for_each(|(i, f)| f.id = i);
         let inner = Arc::new(Inner::new(&plan));
         let run = inner.clone();
         Job { inner, main: Mutex::new(Some(std::thread::spawn(move || run.run(plan)))) }
@@ -120,6 +122,15 @@ impl Job {
     /// Muda quanto da máquina a operação pode usar. Vale a partir da próxima medição.
     pub fn set_profile(&self, profile: Profile) {
         self.inner.profile.store(profile as u8, Relaxed);
+    }
+    /// Os arquivos da operação e o estado de cada um.
+    pub fn files(&self) -> Arc<FileList> {
+        self.inner.files.clone()
+    }
+    /// Pula arquivos, pela posição em [`Job::files`]. Um arquivo pela metade para no próximo bloco e
+    /// não deixa nada no destino. Os que já terminaram ficam como estão.
+    pub fn skip_files(&self, ids: &[usize]) {
+        self.inner.skip_files(ids);
     }
     /// Velocidade ao longo da operação.
     pub fn history(&self) -> Vec<Sample> {
@@ -301,6 +312,7 @@ struct Inner {
     purging: AtomicBool,
     shape: Shape,
     excluded: u64,
+    files: Arc<FileList>,
     state: Mutex<State>,
     /// Acorda as threads de cópia.
     wake: Condvar,
@@ -353,6 +365,7 @@ impl Inner {
             purging: AtomicBool::new(false),
             shape: Shape::new(&plan.src_disk, &plan.dst_disk),
             excluded: plan.excluded,
+            files: Arc::new(FileList::new(plan)),
             state: Mutex::new(state),
             wake: Condvar::new(),
             done: Condvar::new(),
@@ -388,7 +401,7 @@ impl Inner {
     fn run(self: Arc<Self>, mut plan: Plan) {
         let ready = !self.is_cancelled() && self.prepare(&mut plan);
         if ready && !self.is_cancelled() {
-            self.copy_all(&plan);
+            self.copy_all(&mut plan);
         }
         if ready && !self.is_cancelled() && self.options.move_files {
             self.purge(&plan.packages, &plan.roots);
@@ -435,6 +448,7 @@ impl Inner {
             let msg = Failure::io("Não foi possível abrir o destino")(e).message();
             self.issue(&self.options.dest, msg, Kind::Error);
             self.n.failed.fetch_add(plan.files.len().max(1) as u64, Relaxed);
+            plan.files.iter().for_each(|f| self.files.set(f.id, FileState::Failed));
             self.lock().failed = plan.files.clone();
             return false;
         }
@@ -447,6 +461,7 @@ impl Inner {
         plan.dirs.retain(|d| !moved[d.root]);
         plan.files.retain(|f| {
             if moved[f.root] {
+                self.files.set(f.id, FileState::Done);
                 self.count_done(f.size, 0, 0);
             }
             !moved[f.root]
@@ -478,18 +493,19 @@ impl Inner {
     }
 
     /// Copia os arquivos e só volta quando todos tiverem um resultado ou a operação for cancelada.
-    fn copy_all(self: &Arc<Self>, plan: &Plan) {
+    fn copy_all(self: &Arc<Self>, plan: &mut Plan) {
+        let files = std::mem::take(&mut plan.files);
+        let plan = &*plan;
         let limit = |buffers| match self.options.threads {
             Some(n) => n.clamp(1, tuner::MAX_THREADS),
             None => tuner::limit(self.profile(), &plan.src_disk, &plan.dst_disk, self.shape.chunk, buffers),
         };
         {
             let mut s = self.lock();
-            for f in &plan.files {
+            for f in files {
                 let rename = plan.renames(f.root);
                 let dedup = self.options.dedup != Dedup::Off && !rename && !f.link && f.size >= DEDUP_MIN;
-                let item =
-                    Item { file: f.clone(), rename, dedup, placement: Placement::New, lead: None, tries: 0 };
+                let item = Item { file: f, rename, dedup, placement: Placement::New, lead: None, tries: 0 };
                 self.enqueue(&mut s, item);
             }
             s.cap = limit(0);
@@ -602,7 +618,7 @@ impl Inner {
                 return;
             }
             let (msg, kind) = if failed.contains(&p.root) || !p.path.starts_with(&roots[p.root].src) {
-                ("Mantida na origem porque houve falha ao mover esta pasta", Kind::Warning)
+                ("Mantida na origem porque nem tudo desta pasta foi movido", Kind::Warning)
             } else if packages::remove(&p.path, &self.cancelled, &self.n.removed) {
                 ("Excluída da origem", Kind::Excluded)
             } else {
@@ -631,6 +647,7 @@ impl Inner {
     // ------------------------------------------------------------ filas
 
     fn enqueue(&self, s: &mut State, item: Item) {
+        self.files.set(item.file.id, FileState::Waiting);
         let whole = item.rename || item.file.link || item.file.size <= self.shape.small_max;
         if whole {
             s.small.push_back(item)
@@ -765,6 +782,33 @@ impl Inner {
         self.n.done.fetch_add(1, Relaxed);
     }
 
+    /// Marca os arquivos e já tira da fila os que não começaram, mesmo com a operação pausada.
+    fn skip_files(&self, ids: &[usize]) {
+        let mut out = Vec::new();
+        let mut s = self.lock();
+        ids.iter().filter(|i| **i < self.files.len()).for_each(|i| self.files.set_unwanted(*i, true));
+        let State { small, big, .. } = &mut *s;
+        for queue in [small, big] {
+            for item in std::mem::take(queue) {
+                if self.unwanted(&item) { out.push(item) } else { queue.push_back(item) }
+            }
+        }
+        // Conta como ocupado até `skip` terminar, para a operação não acabar no meio.
+        s.busy += 1;
+        drop(s);
+        out.into_iter().for_each(|i| self.skip_unwanted(i));
+        self.lock().busy -= 1;
+        self.wake.notify_all();
+    }
+    fn unwanted(&self, item: &Item) -> bool {
+        self.files.unwanted(item.file.id)
+    }
+    /// Pula um arquivo a pedido. A pasta não foi inteira, então os pacotes dela ficam na origem.
+    fn skip_unwanted(&self, item: Item) {
+        self.lock().failed_roots.insert(item.file.root);
+        self.skip(item);
+    }
+
     /// Conclui um arquivo. É o único lugar que apaga a origem ao mover entre discos.
     fn done(&self, item: Item, dst: &Path, hash: u128, copied: u64, checked: u64) {
         let f = &item.file;
@@ -779,6 +823,7 @@ impl Inner {
                 self.issue(&f.src, format!("Copiado, mas a origem não foi apagada: {why}"), Kind::Warning);
             }
         }
+        self.files.set(f.id, FileState::Done);
         self.count_done(f.size, copied, checked);
         if let Some(key) = item.lead {
             let ready = Copied { path: dst.into(), hash, size: f.size, attrs: f.attrs };
@@ -797,6 +842,7 @@ impl Inner {
         }
     }
     fn skip(&self, mut item: Item) {
+        self.files.set(item.file.id, FileState::Skipped);
         self.n.skipped.fetch_add(1, Relaxed);
         self.n.total.fetch_sub(item.file.size, Relaxed);
         let mut s = self.lock();
@@ -806,6 +852,9 @@ impl Inner {
     fn fail(&self, mut item: Item, f: Failure) {
         if self.is_cancelled() {
             return;
+        }
+        if self.unwanted(&item) {
+            return self.skip_unwanted(item);
         }
         if f.already_exists() {
             // O destino apareceu depois da leitura inicial: vira um conflito como os outros.
@@ -829,6 +878,7 @@ impl Inner {
             item.tries += 1;
             return self.enqueue(&mut s, item);
         }
+        self.files.set(item.file.id, FileState::Failed);
         self.n.failed.fetch_add(1, Relaxed);
         self.n.total.fetch_sub(item.file.size, Relaxed);
         s.failed.push(item.file.clone());
@@ -836,6 +886,15 @@ impl Inner {
         self.release_lead(&mut s, &mut item);
     }
 
+    /// Primeiro passo de todo arquivo. `None` = foi pulado.
+    fn accept(&self, item: Item) -> Option<Item> {
+        if self.unwanted(&item) {
+            self.skip_unwanted(item);
+            return None;
+        }
+        self.files.set(item.file.id, FileState::Copying);
+        self.settle(item)
+    }
     /// Decide sobre um destino que já existe. `None` = o arquivo foi pulado.
     fn settle(&self, mut item: Item) -> Option<Item> {
         if !item.file.exists {
@@ -883,7 +942,10 @@ impl Inner {
                 Claim::First
             }
             Some(Known::Copying(waiting)) => {
-                waiting.extend(item.take());
+                if let Some(i) = item.take() {
+                    self.files.set(i.file.id, FileState::Waiting);
+                    waiting.push(i);
+                }
                 Claim::Wait
             }
             Some(Known::Ready(c)) => Claim::Twin(c.clone()),
@@ -927,7 +989,9 @@ impl Inner {
         match dst {
             Ok(dst) => {
                 report("Repetido, vinculado a");
+                let id = f.id;
                 self.done(item, &dst, twin.hash, 0, 0);
+                self.files.set(id, FileState::Linked);
                 None
             }
             Err(_) => Some(item),
@@ -937,7 +1001,7 @@ impl Inner {
     // ------------------------------------------------------------ arquivos pequenos
 
     fn do_small(&self, item: Item, buf: &mut Buffer) {
-        let Some(item) = self.settle(item) else { return };
+        let Some(item) = self.accept(item) else { return };
         if item.rename {
             return self.do_rename(item);
         }
@@ -1081,7 +1145,7 @@ impl Inner {
 
     /// Abre um arquivo grande e escolhe a primeira fase: copiar ou, se parecer repetido, só ler.
     fn open_big(&self, item: Item, buf: &mut Buffer) {
-        let Some(mut item) = self.settle(item) else { return };
+        let Some(mut item) = self.accept(item) else { return };
         let src = match self.open_source(&mut item.file) {
             Ok(f) => f,
             Err(e) => return self.fail(item, e),
@@ -1158,6 +1222,10 @@ impl Inner {
             // Tem que contar como falha: pular um bloco em silêncio deixaria os outros esperando a
             // vez para sempre.
             return Err(Failure::new("Cancelado", Cause::Changed));
+        }
+        if self.unwanted(&b.item) {
+            // Encerra o arquivo pelo caminho das falhas, que apaga o temporário. `fail` o conta como pulado.
+            return Err(Failure::new("Pulado", Cause::Changed));
         }
         let chunk = self.shape.chunk as u64;
         let offset = i * chunk;
@@ -1280,6 +1348,7 @@ impl Inner {
                     let out = Output { tmp: o.tmp.clone(), file };
                     let next = self.stage(b.item.clone(), Stage::Verify, src, Some(out), hashes);
                     next.copied.store(b.copied.load(Relaxed), Relaxed);
+                    self.files.set(f.id, FileState::Verifying);
                     self.activate(next);
                     return Ok(());
                 }

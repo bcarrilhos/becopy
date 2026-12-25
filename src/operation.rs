@@ -6,7 +6,7 @@
 use crate::packages::{self, Package};
 use crate::plan::Found;
 use crate::text::{bytes, plural};
-use crate::{Disk, Issue, Job, Kind, Options, Plan, Policy, Profile, Sample, Snapshot};
+use crate::{Disk, FileList, Issue, Job, Kind, Options, Plan, Policy, Profile, Sample, Snapshot};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -19,6 +19,8 @@ pub enum Stage {
     Reading,
     /// Espera [`Operation::answer_packages`].
     AskPackages,
+    /// Espera [`Operation::answer_review`]. A lista está em [`Operation::files`].
+    Review,
     /// Espera [`Operation::answer_conflicts`].
     AskConflicts,
     Copying,
@@ -66,6 +68,8 @@ pub enum Request {
         options: Options,
         /// Pergunta antes de deixar pacotes de fora.
         ask_packages: bool,
+        /// Mostra a lista antes de copiar, para a pessoa tirar o que não quer.
+        review: bool,
     },
     /// Localiza as pastas de pacotes e exclui depois da confirmação.
     Clean { roots: Vec<PathBuf>, builds: bool },
@@ -82,6 +86,7 @@ impl Request {
 enum Answer {
     Packages(PackageChoice),
     Policy(Policy),
+    Reviewed,
     Continue,
 }
 #[derive(Default)]
@@ -89,6 +94,8 @@ struct State {
     status: Status,
     answer: Option<Answer>,
     job: Option<Arc<Job>>,
+    /// Lista em revisão. Durante a cópia, quem tem a lista é `job`.
+    files: Option<Arc<FileList>>,
     /// Relatório até o começo da cópia. Depois, quem tem o relatório é `job`.
     issues: Vec<Issue>,
     profile: Profile,
@@ -125,7 +132,7 @@ impl Operation {
         let mut o = Operation { request, shared, main: None };
         let request = o.request.clone();
         o.spawn(move |s| match request {
-            Request::Copy { options, ask_packages } => s.copy(options, ask_packages),
+            Request::Copy { options, ask_packages, review } => s.copy(options, ask_packages, review),
             Request::Clean { roots, builds } => s.clean(&roots, builds),
         });
         o
@@ -160,6 +167,29 @@ impl Operation {
         let mut all = job.map_or(own, |j| j.issues());
         all.drain(..from.min(all.len()));
         all
+    }
+    /// Arquivos da operação, na revisão ou durante a cópia. Uma nova tentativa tem uma lista nova.
+    pub fn files(&self) -> Option<Arc<FileList>> {
+        let s = self.shared.lock();
+        s.job.as_ref().map(|j| j.files()).or_else(|| s.files.clone())
+    }
+    /// Pula arquivos durante a cópia, pela posição na lista.
+    pub fn skip_files(&self, ids: &[usize]) {
+        let job = self.shared.lock().job.clone();
+        if let Some(j) = job {
+            j.skip_files(ids);
+        }
+    }
+    /// Na revisão, tira arquivos da lista ou os devolve.
+    pub fn set_removed(&self, ids: &[usize], removed: bool) {
+        let s = self.shared.lock();
+        if let (Stage::Review, Some(files)) = (s.status.stage, &s.files) {
+            ids.iter().for_each(|i| files.set_unwanted(*i, removed));
+        }
+    }
+    /// Termina a revisão e segue com o que ficou na lista.
+    pub fn answer_review(&self) {
+        self.shared.answer(Stage::Review, Answer::Reviewed);
     }
     pub fn answer_packages(&self, choice: PackageChoice) {
         self.shared.answer(Stage::AskPackages, Answer::Packages(choice));
@@ -292,7 +322,7 @@ impl Shared {
 
     // ------------------------------------------------------------ cópia
 
-    fn copy(&self, options: Options, ask_packages: bool) {
+    fn copy(&self, options: Options, ask_packages: bool, review: bool) {
         let Some(mut plan) = self.scan(options) else { return };
         if ask_packages && plan.packages().next().is_some() {
             let summary = self.summarize(&plan);
@@ -312,6 +342,15 @@ impl Shared {
                 Some(Answer::Packages(choice)) => plan.set_purge(choice == PackageChoice::Purge),
                 _ => return,
             }
+        }
+        if review && plan.file_count() > 0 {
+            let files = Arc::new(FileList::new(&plan));
+            self.lock().files = Some(files.clone());
+            let answer = self.ask(|s| s.stage = Stage::Review);
+            if answer.is_none() {
+                return;
+            }
+            plan.remove(|i| files.unwanted(i));
         }
         let conflicts = plan.conflict_count() as u64;
         if conflicts > 0 {
@@ -374,6 +413,7 @@ impl Shared {
             let job = Job::start(plan);
             job.set_profile(s.profile);
             s.job = Some(Arc::new(job));
+            s.files = None;
             s.status.stage = Stage::Copying;
         }
         let job = self.lock().job.clone();
