@@ -1,11 +1,15 @@
 //! O que muda de um sistema para outro. Cada módulo oferece as mesmas funções; o resto do motor
 //! não sabe em que sistema está.
 
+#[cfg(windows)]
+mod shadow;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use shadow::*;
 #[cfg(unix)]
 pub use unix::*;
 #[cfg(windows)]

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::SystemTime;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Console::{
     ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
@@ -31,7 +32,7 @@ pub(crate) fn symlink(_: &Path, _: &Path) -> io::Result<()> {
 
 /// Caminho para as chamadas diretas ao Windows. Perto do limite de 260 caracteres, usa o prefixo
 /// `\\?\`. A biblioteca padrão já faz o mesmo nas chamadas dela.
-fn wide(path: &Path) -> Vec<u16> {
+pub(super) fn wide(path: &Path) -> Vec<u16> {
     let w: Vec<u16> = path.as_os_str().encode_wide().collect();
     let text = path.as_os_str().to_string_lossy();
     let prefix = if w.len() < 240 || text.starts_with(r"\\?\") {
@@ -107,23 +108,23 @@ fn set_attributes(path: &Path, attributes: u32) -> io::Result<()> {
     check(unsafe { SetFileAttributesW(wide(path).as_ptr(), a) })
 }
 
-/// Copia os fluxos extras do NTFS, como a marca "baixado da internet". `false` se algum se perdeu.
-pub(crate) fn copy_streams(src: &File, from: &Path, to: &Path) -> bool {
+/// Caminhos dos fluxos extras do NTFS de um arquivo aberto, como a marca "baixado da internet".
+pub(crate) fn extra_streams(file: &File, path: &Path) -> Vec<PathBuf> {
     // u64 garante o alinhamento que FILE_STREAM_INFO exige.
     let mut buf = vec![0u64; 8192];
     // SAFETY: o tamanho informado é o do buffer.
     let ok = unsafe {
         GetFileInformationByHandleEx(
-            src.as_raw_handle(),
+            file.as_raw_handle(),
             FileStreamInfo,
             buf.as_mut_ptr().cast(),
             size_of_val(&buf[..]) as u32,
         )
     };
+    let mut all = Vec::new();
     if ok == 0 {
-        return true; // o disco não tem fluxos (FAT, rede)
+        return all; // o disco não tem fluxos (FAT, rede)
     }
-    let mut all = true;
     let mut p = buf.as_ptr().cast::<u8>();
     loop {
         // SAFETY: o Windows monta a lista dentro do buffer; NextEntryOffset leva à próxima entrada
@@ -135,16 +136,9 @@ pub(crate) fn copy_streams(src: &File, from: &Path, to: &Path) -> bool {
         };
         let name = std::ffi::OsString::from_wide(name);
         if !name.is_empty() && name != "::$DATA" {
-            let stream = |base: &Path| -> PathBuf {
-                let mut s = base.as_os_str().to_os_string();
-                s.push(&name);
-                s.into()
-            };
-            let copied = File::open(stream(from)).and_then(|mut a| {
-                let mut b = File::create(stream(to))?;
-                io::copy(&mut a, &mut b)
-            });
-            all &= copied.is_ok();
+            let mut s = path.as_os_str().to_os_string();
+            s.push(&name);
+            all.push(s.into());
         }
         if next == 0 {
             return all;
@@ -152,6 +146,114 @@ pub(crate) fn copy_streams(src: &File, from: &Path, to: &Path) -> bool {
         // SAFETY: ver acima.
         p = unsafe { p.add(next as usize) };
     }
+}
+/// Copia os fluxos extras. `false` se algum se perdeu.
+pub(crate) fn copy_streams(src: &File, from: &Path, to: &Path) -> bool {
+    let skip = from.as_os_str().encode_wide().count();
+    extra_streams(src, from).iter().fold(true, |all, stream| {
+        let name: Vec<u16> = stream.as_os_str().encode_wide().skip(skip).collect();
+        let mut target = to.as_os_str().to_os_string();
+        target.push(std::ffi::OsString::from_wide(&name));
+        let copied = File::open(stream).and_then(|mut a| {
+            let mut b = File::create(PathBuf::from(target))?;
+            io::copy(&mut a, &mut b)
+        });
+        all & copied.is_ok()
+    })
+}
+
+// ---------------------------------------------------------------- permissões
+
+/// Descritor de segurança de um arquivo ou pasta: dono, grupo e ACL, em um bloco só.
+struct Security(Vec<u64>);
+impl Security {
+    fn of(path: &Path) -> io::Result<Security> {
+        const PARTS: u32 =
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let path = wide(path);
+        let mut data = vec![0u64; 128]; // u64 garante o alinhamento
+        loop {
+            let (size, mut need) = (size_of_val(&data[..]) as u32, 0);
+            // SAFETY: caminho terminado em zero e tamanho do próprio buffer.
+            let ok =
+                unsafe { GetFileSecurityW(path.as_ptr(), PARTS, data.as_mut_ptr().cast(), size, &mut need) };
+            match check(ok) {
+                Ok(()) => return Ok(Security(data)),
+                Err(e) if e.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32) && need > size => {
+                    data = vec![0; (need as usize).div_ceil(8)];
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fn ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0.as_ptr() as PSECURITY_DESCRIPTOR
+    }
+    /// Aplica exatamente esta ACL, com as marcas de herança, como faz o robocopy.
+    fn apply(&self, path: &Path) -> io::Result<()> {
+        let (mut control, mut revision) = (0, 0);
+        // SAFETY: o descritor é o que o Windows devolveu, em memória alinhada.
+        check(unsafe { GetSecurityDescriptorControl(self.ptr(), &mut control, &mut revision) })?;
+        if control & SE_DACL_AUTO_INHERITED != 0 {
+            // Sem este pedido, o Windows descartaria a marca de que a herança já foi calculada.
+            // SAFETY: como acima.
+            unsafe {
+                SetSecurityDescriptorControl(self.ptr(), SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERIT_REQ)
+            };
+        }
+        let path = wide(path);
+        let guard = if control & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        let acl = DACL_SECURITY_INFORMATION | guard;
+        // SAFETY: caminho terminado em zero e descritor válido.
+        let set = |parts| check(unsafe { SetFileSecurityW(path.as_ptr(), parts, self.ptr()) });
+        // Trocar o dono exige administrador. Sem isso, vale a ACL, que é o que controla o acesso.
+        if enable_owner_change() && set(acl | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION).is_ok()
+        {
+            return Ok(());
+        }
+        set(acl)
+    }
+}
+/// Copia dono (se for administrador) e permissões de acesso.
+pub(crate) fn copy_security(from: &Path, to: &Path) -> io::Result<()> {
+    Security::of(from).and_then(|s| s.apply(to)).map_err(|e| match e.raw_os_error().map(|c| c as u32) {
+        // FAT, exFAT e alguns servidores de rede.
+        Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => ErrorKind::Unsupported.into(),
+        _ => e,
+    })
+}
+/// Distingue arquivos com permissões diferentes, que não podem ser vinculados entre si.
+pub(crate) fn security_class(path: &Path) -> u32 {
+    let words = Security::of(path).map(|s| s.0).unwrap_or_default();
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    xxhash_rust::xxh3::xxh3_64(&bytes) as u32
+}
+/// Liga o privilégio de definir qualquer dono, que só administradores têm.
+fn enable_owner_change() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let mut token = null_mut();
+        let name: Vec<u16> = "SeRestorePrivilege\0".encode_utf16().collect();
+        // SAFETY: ponteiros válidos; o token aberto é fechado antes de sair. Um privilégio que a
+        // conta não tem deixa ERROR_NOT_ALL_ASSIGNED mesmo com retorno de sucesso.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut change: TOKEN_PRIVILEGES = zeroed();
+            change.PrivilegeCount = 1;
+            change.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            let ok = LookupPrivilegeValueW(null(), name.as_ptr(), &mut change.Privileges[0].Luid) != 0
+                && AdjustTokenPrivileges(token, 0, &change, 0, null_mut(), null_mut()) != 0
+                && GetLastError() == ERROR_SUCCESS;
+            CloseHandle(token);
+            ok
+        }
+    })
 }
 
 // ---------------------------------------------------------------- arquivos
@@ -183,6 +285,20 @@ pub(crate) fn open_verify(path: &Path) -> io::Result<File> {
 }
 pub(crate) fn open_uncached(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).share_mode(SHARE).custom_flags(FILE_FLAG_NO_BUFFERING).open(path)
+}
+/// Abre para sobrescrever antes de excluir, sem passar por links.
+pub(crate) fn open_erase(path: &Path) -> io::Result<File> {
+    clear_readonly(path);
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(SHARE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+/// Quantos nomes (hardlinks) levam a este arquivo.
+pub(crate) fn link_count(file: &File) -> io::Result<u64> {
+    information(file).map(|i| i.nNumberOfLinks.into())
 }
 /// O conteúdo está mesmo no disco? Tocar em um arquivo que só existe na nuvem o baixaria, e
 /// trechos vazios ou comprimidos dariam uma velocidade falsa.
@@ -290,8 +406,17 @@ pub(crate) fn is_disconnected(e: &io::Error) -> bool {
         ERROR_NO_SUCH_DEVICE,
         ERROR_DEVICE_NOT_CONNECTED,
         ERROR_NETWORK_UNREACHABLE,
+        ERROR_BAD_NET_NAME,
+        ERROR_NO_NET_OR_BAD_PATH,
+        ERROR_REM_NOT_LIST,
+        ERROR_SEM_TIMEOUT,
+        ERROR_CONNECTION_ABORTED,
     ];
     e.raw_os_error().is_some_and(|c| GONE.contains(&(c as u32)))
+}
+/// Outro programa abriu o arquivo sem deixar que ele seja lido.
+pub(crate) fn is_locked(e: &io::Error) -> bool {
+    [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].map(|c| Some(c as i32)).contains(&e.raw_os_error())
 }
 
 // ---------------------------------------------------------------- discos
@@ -300,12 +425,19 @@ pub(crate) fn is_disconnected(e: &io::Error) -> bool {
 fn open_query(path: &Path) -> io::Result<File> {
     OpenOptions::new().access_mode(0).share_mode(SHARE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
 }
-pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
-    let f = open_query(path)?;
+fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // SAFETY: só inteiros, então zerado é válido.
     let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
     // SAFETY: handle vivo e estrutura do tamanho certo.
-    check(unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut i) })?;
+    check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut i) })?;
+    Ok(i)
+}
+/// Identifica o volume de um caminho pelo número de série, que não muda ao reconectar.
+pub(crate) fn volume_key(path: &Path) -> Option<String> {
+    file_id(path).ok().map(|i| format!("{:x}", i.volume))
+}
+pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
+    let i = information(&open_query(path)?)?;
     Ok(FileId {
         volume: i.dwVolumeSerialNumber.into(),
         file: u64::from(i.nFileIndexHigh) << 32 | u64::from(i.nFileIndexLow),
@@ -357,16 +489,30 @@ pub(crate) fn volumes() -> Vec<PathBuf> {
         })
         .collect()
 }
+/// Raiz do volume de um caminho, como `C:\`, terminada em zero.
+fn volume_root(path: &Path) -> Option<[u16; 1024]> {
+    let mut root = [0u16; 1024];
+    // SAFETY: tamanho em caracteres, igual ao do vetor.
+    let ok = unsafe { GetVolumePathNameW(wide(path).as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+    (ok != 0).then_some(root)
+}
+/// A raiz do volume, se for de um disco local: só dele dá para tirar um instantâneo.
+pub(crate) fn local_root(path: &Path) -> Option<PathBuf> {
+    const DRIVE_REMOTE: u32 = 4;
+    let root = volume_root(path)?;
+    // SAFETY: texto terminado em zero.
+    if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE {
+        return None;
+    }
+    let end = root.iter().position(|c| *c == 0).unwrap_or(root.len());
+    Some(std::ffi::OsString::from_wide(&root[..end]).into())
+}
 pub fn disk_info(path: &Path) -> DiskInfo {
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_REMOTE: u32 = 4;
     let mut info = DiskInfo::new(Disk::Ssd, None);
-    let mut root = [0u16; 1024];
-    // SAFETY: tamanho em caracteres, igual ao do vetor.
-    if unsafe { GetVolumePathNameW(wide(path).as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
-        return info;
-    }
-    // SAFETY: a chamada anterior terminou o texto em zero.
+    let Some(root) = volume_root(path) else { return info };
+    // SAFETY: `volume_root` devolve o texto terminado em zero.
     match unsafe { GetDriveTypeW(root.as_ptr()) } {
         DRIVE_REMOTE => return DiskInfo::new(Disk::Net, None),
         DRIVE_REMOVABLE => info.kind = Disk::Usb,

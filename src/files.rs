@@ -4,6 +4,7 @@
 //! tem o próprio valor atômico, e a lista em si não muda depois de criada.
 
 use crate::plan::{Entry, Plan};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
@@ -91,6 +92,10 @@ impl FileList {
     /// A pessoa mandou pular ou tirou da lista? O estado só vira `Skipped` quando o motor obedece.
     pub fn unwanted(&self, i: usize) -> bool {
         self.rows[i].unwanted.load(Relaxed)
+    }
+    /// Caminhos, entre estas posições, do que a pessoa não quer.
+    pub(crate) fn unwanted_paths(&self, ids: impl IntoIterator<Item = usize>) -> HashSet<PathBuf> {
+        ids.into_iter().filter(|i| self.unwanted(*i)).map(|i| self.rows[i].path.clone()).collect()
     }
     /// Posição de um arquivo em andamento, para a lista acompanhar a cópia.
     pub fn current(&self) -> usize {

@@ -10,6 +10,7 @@ use crate::tray;
 use crate::win::{self, Child, HFONT, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use becopy::history::{Action, Outcome, Record};
 use becopy::operation::{Operation, PackageChoice, Request, Stage, Status};
+use becopy::queue::Queue;
 use becopy::settings::Packages;
 use becopy::text::{bytes, disk, duration, number, plural, remaining};
 use becopy::{Dedup, FileList, FileState, Issue, Kind, Policy};
@@ -33,6 +34,7 @@ const RETRY: u16 = 213;
 const SAVE: u16 = 214;
 const CLOSE: u16 = 215;
 const LIST: u16 = 216;
+const START_NOW: u16 = 217;
 const FILES: u16 = 230;
 const SKIP: u16 = 231;
 const REMOVE: u16 = 232;
@@ -105,7 +107,8 @@ impl Drop for CopyWindow {
 
 impl CopyWindow {
     /// Cria a janela, ainda escondida, e inicia a operação.
-    pub fn start(request: Request, cut: bool) -> CopyWindow {
+    /// Com `wait`, a cópia espera a vez na fila.
+    pub fn start(queue: &Arc<Queue>, request: Request, wait: bool, cut: bool) -> CopyWindow {
         // SAFETY: textos terminados em zero.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -145,6 +148,7 @@ impl CopyWindow {
         add(RETRY, "Tentar de novo", Look::Primary);
         add(SAVE, "Salvar relatório…", Look::Normal);
         add(CLOSE, "Fechar", Look::Normal);
+        add(START_NOW, "Começar agora", Look::Normal);
         let style = WS_VSCROLL | WS_HSCROLL | (LBS_NOINTEGRALHEIGHT | LBS_NOSEL) as u32;
         let list = win::child(hwnd, &Child { class: "LISTBOX", text: "", style, id: LIST });
         let list_font = new_font(12, 400);
@@ -164,7 +168,7 @@ impl CopyWindow {
             wanted: Cell::default(),
             frame: Frame::fixed(),
             buttons,
-            operation: RefCell::new(Operation::start(request)),
+            operation: RefCell::new(Operation::start_in(queue, request, wait)),
             status: RefCell::default(),
             issues: RefCell::default(),
             active: Cell::new(true),
@@ -187,6 +191,13 @@ impl CopyWindow {
     pub fn paused(&self) -> bool {
         self.status.borrow().copy.paused
     }
+    /// Esperando a vez na fila.
+    pub fn waiting(&self) -> bool {
+        self.status.borrow().stage == Stage::Waiting
+    }
+    pub fn start_now(&self) {
+        self.operation.borrow().start_now();
+    }
     pub fn pause(&self, on: bool) {
         self.operation.borrow().pause(on);
     }
@@ -208,6 +219,9 @@ impl CopyWindow {
     pub fn verb(&self) -> &'static str {
         match &self.operation.borrow().request {
             r if r.is_clean() => "Limpando",
+            Request::Hash { .. } => "Calculando",
+            Request::Check { .. } => "Conferindo",
+            Request::Erase { .. } => "Excluindo",
             r if r.is_move() => "Movendo",
             _ => "Copiando",
         }
@@ -220,6 +234,12 @@ impl CopyWindow {
     }
     fn is_remote(&self) -> bool {
         matches!(self.operation.borrow().request, Request::Fetch { .. })
+    }
+    /// Checksums e exclusão segura: o resultado é o que a pessoa quer ver, então a janela não se
+    /// fecha sozinha no fim.
+    fn is_tool(&self) -> bool {
+        use Request::{Check, Erase, Hash};
+        matches!(self.operation.borrow().request, Hash { .. } | Check { .. } | Erase { .. })
     }
     /// Com conferência, cada byte é trabalhado duas vezes.
     fn verifies(&self) -> bool {
@@ -248,6 +268,16 @@ impl CopyWindow {
         let mut list_top = None;
         let mut files_box = None;
         match stage {
+            Stage::AskErase => {
+                y += s(112);
+                let gone = "Sem volta: não vão para a Lixeira";
+                b.get(PACKAGES_1).danger.set(true);
+                b.get(PACKAGES_1).set_label("Sobrescrever e excluir", gone);
+                b.get(PACKAGES_2).set_label("Não excluir nada", "");
+                put(PACKAGES_1, m, y, right - m, s(56));
+                put(PACKAGES_2, m, y + s(62), right - m, s(40));
+                y += s(118);
+            }
             Stage::AskPackages | Stage::AskConflicts => {
                 y += s(if stage == Stage::AskPackages { 92 } else { 62 });
                 if self.is_clean() {
@@ -309,17 +339,25 @@ impl CopyWindow {
                 }
                 y += s(48);
             }
-            Stage::Reading | Stage::Copying | Stage::Purging => {
+            Stage::Waiting => {
+                y += s(72);
+                put(CANCEL, right - s(30), y + s(1), s(30), s(30));
+                put(START_NOW, m, y, width(START_NOW), s(32));
+                y += s(48);
+            }
+            Stage::Reading | Stage::Working | Stage::Copying | Stage::Purging => {
                 let copying = stage == Stage::Copying;
                 let full = app().settings().details && copying;
                 put(CANCEL, right - s(30), y + s(24), s(30), s(30));
-                if copying {
+                if copying || stage == Stage::Working {
                     put(PAUSE, right - s(62), y + s(24), s(30), s(30));
                 }
                 y += s(64);
                 self.chart.set(rect(m, y, right, y + s(if full { 96 } else { 14 })));
                 y = self.chart.get().bottom + s(12);
                 if self.notice.borrow().is_some() {
+                    let waiting = self.status.borrow().copy.reconnecting;
+                    b.get(RESUME).set_label(if waiting { "Tentar agora" } else { "Continuar" }, "");
                     put(RESUME, right - width(RESUME), y + s(2), width(RESUME), s(32));
                     y += s(46);
                 }
@@ -416,7 +454,8 @@ impl CopyWindow {
         self.buttons.set_on(PAUSE, status.copy.paused);
         *self.status.borrow_mut() = status;
         self.update_files();
-        let question = matches!(stage, Stage::AskPackages | Stage::Review | Stage::AskConflicts);
+        let question =
+            matches!(stage, Stage::AskPackages | Stage::Review | Stage::AskConflicts | Stage::AskErase);
         let asking = question || notice.is_some();
         let changed =
             stage != self.shown.get() || self.notice.replace(notice) != self.status.borrow().copy.notice;
@@ -432,14 +471,16 @@ impl CopyWindow {
                 self.fill_list();
             }
             self.layout();
-            self.show(true);
+            // Quem só espera na fila não precisa de atenção.
+            self.show(stage != Stage::Waiting);
             // O foco não começa em uma resposta que exclui arquivos.
             let safe = stage == Stage::AskPackages && !self.is_clean() && !self.is_move();
-            win::focus(match stage {
-                Stage::Review => self.file_list.hwnd,
-                _ if safe => self.buttons.get(PACKAGES_1).hwnd,
-                _ => self.hwnd,
-            });
+            match stage {
+                Stage::Waiting => {}
+                Stage::Review => win::focus(self.file_list.hwnd),
+                _ if safe => win::focus(self.buttons.get(PACKAGES_1).hwnd),
+                _ => win::focus(self.hwnd),
+            }
         } else if visible && changed {
             self.layout();
         } else if visible {
@@ -448,7 +489,7 @@ impl CopyWindow {
         let part = self.part();
         let progress = match stage {
             Stage::Reading => Progress::Unknown,
-            _ if asking || self.paused() => Progress::Paused(part),
+            _ if asking || self.paused() || stage == Stage::Waiting => Progress::Paused(part),
             _ => Progress::Running(part),
         };
         app().taskbar().set(self.hwnd, progress);
@@ -510,7 +551,9 @@ impl CopyWindow {
     }
     fn skip_selected(&self) {
         let ids: Vec<usize> = self.file_list.selected().collect();
-        self.operation.borrow().skip_files(&ids);
+        if let Some(files) = &*self.files.borrow() {
+            self.operation.borrow().skip_files(files, &ids);
+        }
         // Sem seleção, a lista volta a acompanhar a cópia.
         self.file_list.select_none();
         win::invalidate(self.file_list.hwnd);
@@ -583,6 +626,9 @@ impl CopyWindow {
         let summary = match &self.operation.borrow().request {
             Request::Clean { .. } => clean_summary(&s),
             Request::Fetch { options, .. } => copy_summary(&s, options.dedup),
+            Request::Hash { .. } => tool_summary(&s, "arquivo lido", "arquivos lidos"),
+            Request::Check { .. } => tool_summary(&s, "arquivo confere", "arquivos conferem"),
+            Request::Erase { .. } => tool_summary(&s, "arquivo excluído", "arquivos excluídos"),
             Request::Copy { options, .. } => {
                 if self.cut && !s.copy.cancelled && s.copy.files_failed == 0 {
                     dialogs::forget_cut(app().hub(), &options.sources[0]);
@@ -601,7 +647,7 @@ impl CopyWindow {
         self.record(&s);
         app().set_last(self.hwnd, summary);
         let attention = self.issues.borrow().iter().any(|i| matches!(i.kind, Kind::Error | Kind::Warning));
-        if attention && !s.copy.cancelled {
+        if (attention || self.is_tool()) && !s.copy.cancelled {
             self.layout();
             self.show(false);
             app::flash(self.hwnd);
@@ -622,20 +668,23 @@ impl CopyWindow {
         };
         let operation = self.operation.borrow();
         let remote: Vec<PathBuf>;
-        let (action, files, size, sources, dest) = match &operation.request {
+        let (action, files, size, sources, dests) = match &operation.request {
             Request::Clean { roots, .. } => {
-                (Action::Clean, copy.purged_files, status.packages.bytes, roots, PathBuf::new())
+                (Action::Clean, copy.purged_files, status.packages.bytes, roots, Vec::new())
             }
             Request::Copy { options, .. } => {
                 let action = if options.move_files { Action::Move } else { Action::Copy };
-                let dest = std::path::absolute(&options.dest).unwrap_or(options.dest.clone());
-                (action, copy.files_done, copy.bytes_done, &options.sources, dest)
+                let dests = std::iter::once(&options.dest).chain(&options.also);
+                let dests = dests.map(|d| std::path::absolute(d).unwrap_or(d.clone())).collect();
+                (action, copy.files_done, copy.bytes_done, &options.sources, dests)
             }
             Request::Fetch { from, options, .. } => {
                 remote = from.paths.iter().map(|p| format!("{}/{p}", from.remote.host.name).into()).collect();
                 let dest = std::path::absolute(&options.dest).unwrap_or(options.dest.clone());
-                (Action::Fetch, copy.files_done, copy.bytes_done, &remote, dest)
+                (Action::Fetch, copy.files_done, copy.bytes_done, &remote, vec![dest])
             }
+            // As ferramentas não copiam nada.
+            _ => return,
         };
         // Desistir em uma pergunta ou não achar pacotes não é uma cópia.
         if files == 0 && (outcome == Outcome::Cancelled || action == Action::Clean) {
@@ -650,7 +699,7 @@ impl CopyWindow {
             failed,
             bytes: size,
             seconds: copy.seconds,
-            dest,
+            dests,
             sources: sources.clone(),
             source_count: sources.len(),
         });
@@ -674,7 +723,10 @@ impl CopyWindow {
             Stage::AskPackages => "Pacotes encontrados",
             Stage::Review => "Revisar a lista",
             Stage::AskConflicts => "Substituir ou pular arquivos",
+            Stage::Waiting => "Na fila",
             Stage::Purging => "Excluindo pacotes",
+            Stage::AskErase => "Exclusão segura",
+            Stage::Working => self.verb(),
             Stage::Done => "Relatório",
             Stage::Copying => &state,
         };
@@ -705,6 +757,15 @@ impl CopyWindow {
                 self.paint_route(c, files, y + s(33), right);
                 c.round(self.files_box.get(), s(4), FIELD, Some(LINE));
             }
+            Stage::AskErase => {
+                let n = plural(copy.files_total, "arquivo", "arquivos");
+                c.text(&format!("Excluir {n}?"), line(y, 28), Font::Head, INK, LEFT);
+                let size = format!("{} de conteúdo serão sobrescritos", bytes(copy.bytes_total));
+                c.text(&size, line(y + s(34), 20), Font::Text, MUTED, LEFT);
+                let note = "Em SSD e pendrive, o próprio disco pode guardar cópias antigas que nenhum \
+                            programa alcança.";
+                c.text(note, line(y + s(58), 40), Font::Text, AMBER, WRAP);
+            }
             Stage::AskConflicts => {
                 let n = plural(
                     status.conflicts,
@@ -712,6 +773,14 @@ impl CopyWindow {
                     "arquivos já existem no destino",
                 );
                 c.text(&n, line(y, 28), Font::Head, INK, LEFT);
+                self.paint_route(c, copy.files_total, y + s(33), right);
+            }
+            Stage::Waiting => {
+                let head = match status.ahead {
+                    1 => "Esperando a outra cópia terminar".into(),
+                    n => format!("Esperando {} cópias terminarem", number(n as u64)),
+                };
+                c.text(&head, line(y, 28), Font::Head, INK, LEFT);
                 self.paint_route(c, copy.files_total, y + s(33), right);
             }
             Stage::Done => {
@@ -730,6 +799,11 @@ impl CopyWindow {
                     (Stage::Reading, true) => "Procurando pastas de pacotes",
                     (Stage::Reading, _) => "Lendo tudo antes de começar",
                     (_, true) => "Excluindo as pastas de pacotes",
+                    (Stage::Working, _) => match &self.operation.borrow().request {
+                        Request::Hash { .. } => "Calculando os checksums",
+                        Request::Check { .. } => "Comparando os arquivos com os checksums",
+                        _ => "Sobrescrevendo e excluindo",
+                    },
                     _ => "Tudo foi movido. Falta excluir os pacotes da origem",
                 };
                 let big = match stage {
@@ -746,7 +820,7 @@ impl CopyWindow {
                     c.text(above, line(y, 20), Font::Text, MUTED, LEFT);
                 }
                 c.text(&big, rect(m, y + s(24), right - s(70), y + s(54)), Font::Percent, INK, LEFT);
-                self.paint_chart(c, &status, stage != Stage::Copying);
+                self.paint_chart(c, &status, !matches!(stage, Stage::Copying | Stage::Working));
                 self.paint_details(c, &status, right);
                 if stage == Stage::Copying && app().settings().file_list && !self.is_remote() {
                     c.round(self.files_box.get(), s(4), FIELD, Some(LINE));
@@ -764,9 +838,12 @@ impl CopyWindow {
                 (place_name(source.parent().unwrap_or(source)), options)
             }
             Request::Fetch { from, options, .. } => (from.remote.host.name.clone(), options),
-            Request::Clean { .. } => return,
+            _ => return,
         };
-        let to = place_name(&std::path::absolute(&options.dest).unwrap_or(options.dest.clone()));
+        let mut to = place_name(&std::path::absolute(&options.dest).unwrap_or(options.dest.clone()));
+        if !options.also.is_empty() {
+            to += &format!(" e mais {}", options.also.len());
+        }
         let start = format!("{} {} de ", self.verb(), plural(files, "item", "itens"));
         let width = |t: &str| c.width(t, Font::Text);
         let mut x = s(MARGIN);
@@ -847,6 +924,10 @@ impl CopyWindow {
             return;
         }
         let name = copy.current.as_ref().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
+        let name = match copy.unlocking {
+            0 => name.into_owned(),
+            n => format!("Preparando {} em uso", plural(n, "arquivo", "arquivos")),
+        };
         let time = match copy.remaining {
             _ if copy.paused => "Pausado".into(),
             Some(t) => remaining(t),
@@ -867,7 +948,7 @@ impl CopyWindow {
         let active = app().active() as u64;
         add(if active > 1 { active } else { 0 }, "operação", "operações");
         for (label, value) in [
-            ("Nome:", &*name),
+            ("Nome:", &name),
             ("Tempo restante:", &time),
             ("Itens restantes:", &left),
             ("Threads:", &threads),
@@ -947,6 +1028,7 @@ impl CopyWindow {
                 self.pull();
             }
             CANCEL | GIVE_UP => self.cancel(),
+            START_NOW => self.start_now(),
             MORE => {
                 app().change(|c| c.details = !c.details);
                 self.layout();
@@ -961,6 +1043,9 @@ impl CopyWindow {
             ALWAYS => {
                 self.always.set(!self.always.get());
                 self.buttons.set_on(ALWAYS, self.always.get());
+            }
+            PACKAGES_1 | PACKAGES_2 if self.shown.get() == Stage::AskErase => {
+                self.operation.borrow().answer_erase(id == PACKAGES_1);
             }
             PACKAGES_1..=PACKAGES_3 => {
                 let answers = self.package_answers();
@@ -1013,6 +1098,7 @@ fn kind_name(k: Kind) -> &'static str {
         Kind::Warning => "Aviso",
         Kind::Excluded => "Pacote ou filtro",
         Kind::Duplicate => "Repetido",
+        Kind::Info => "Nota",
     }
 }
 /// Nome de uma pasta para mostrar. A raiz de um disco não tem nome próprio.
@@ -1040,6 +1126,17 @@ fn clean_summary(s: &Status) -> String {
     let mut t = format!("{gone}, {}", plural(c.purged_files, "arquivo", "arquivos"));
     if c.packages_kept == 0 {
         t += &format!(", {} liberados", bytes(s.packages.bytes));
+    }
+    t
+}
+fn tool_summary(s: &Status, one: &str, many: &str) -> String {
+    let c = &s.copy;
+    if c.cancelled {
+        return "Cancelado".into();
+    }
+    let mut t = format!("{}, {}", plural(c.files_done, one, many), bytes(c.bytes_done));
+    if c.files_failed > 0 {
+        t += &format!(" · {}", plural(c.files_failed, "falha", "falhas"));
     }
     t
 }

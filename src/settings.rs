@@ -1,5 +1,6 @@
 //! Preferências da janela. Um arquivo de texto com uma linha por opção: nome, tabulação e valor.
 
+use crate::checksum::Algorithm;
 use crate::disks::{Catalog, user_dir, write_whole};
 use crate::{Dedup, Options, Profile};
 use std::io;
@@ -32,6 +33,22 @@ pub struct Settings {
     /// Nomes ou curingas a deixar de fora, separados por ponto e vírgula.
     pub exclude: String,
     pub verify: bool,
+    /// Uma cópia espera a outra terminar.
+    pub queue: bool,
+    /// O colar e o arrastar do Explorer usam o BeCopy.
+    pub explorer: bool,
+    /// Mostra os itens do BeCopy no botão direito do Explorer.
+    pub explorer_menu: bool,
+    /// Vale também para as cópias do Explorer o que `dedup` diz. Desligado, elas copiam tudo.
+    pub explorer_dedup: bool,
+    /// Copia arquivos em uso a partir de um instantâneo do disco.
+    pub locked_files: bool,
+    /// Copia as permissões (ACL).
+    pub permissions: bool,
+    /// Grava no destino os hashes do que foi copiado.
+    pub checksum: Option<Algorithm>,
+    /// Comando a rodar no fim de cada cópia. Vazio = nenhum.
+    pub after: String,
     pub profile: Profile,
     pub startup: Startup,
     /// Mostra o gráfico e os detalhes na janela de andamento.
@@ -59,6 +76,14 @@ impl Default for Settings {
             skip_installers: false,
             exclude: String::new(),
             verify: false,
+            queue: true,
+            explorer: false,
+            explorer_menu: false,
+            explorer_dedup: false,
+            locked_files: true,
+            permissions: false,
+            checksum: None,
+            after: String::new(),
             profile: Profile::Auto,
             startup: Startup::Tray,
             details: true,
@@ -66,7 +91,7 @@ impl Default for Settings {
             review: false,
             history: true,
             favorites: Vec::new(),
-            tray_menu: 0x3F,
+            tray_menu: 0x1BF,
             tray_notice: false,
         }
     }
@@ -80,6 +105,13 @@ const PROFILE: &[(&str, Profile)] =
     &[("light", Profile::Light), ("auto", Profile::Auto), ("max", Profile::Max)];
 const STARTUP: &[(&str, Startup)] =
     &[("tray", Startup::Tray), ("minimized", Startup::Minimized), ("window", Startup::Window)];
+const CHECKSUM: &[(&str, Option<Algorithm>)] = &[
+    ("off", None),
+    ("md5", Some(Algorithm::Md5)),
+    ("sha1", Some(Algorithm::Sha1)),
+    ("sha256", Some(Algorithm::Sha256)),
+    ("sha512", Some(Algorithm::Sha512)),
+];
 const SWITCH: &[(&str, bool)] = &[("on", true), ("off", false)];
 
 fn name<T: PartialEq>(names: &[(&'static str, T)], value: T) -> &'static str {
@@ -136,10 +168,21 @@ impl Settings {
             purge: move_files && self.purge && self.packages == Packages::Skip,
             known_disks,
             test_disks,
+            locked_files: self.locked_files,
+            permissions: self.permissions,
+            checksum: self.checksum,
+            after: Some(self.after.trim().to_string()).filter(|a| !a.is_empty()),
             ..Default::default()
         }
     }
 
+    /// Opções de uma cópia feita pelo Explorer, que se comporta como a do Windows: nada fica de fora
+    /// por nome, e os repetidos só são tratados se o usuário pedir.
+    pub fn explorer_options(&self, sources: Vec<PathBuf>, dest: PathBuf, move_files: bool) -> Options {
+        let dedup = if self.explorer_dedup { self.dedup } else { Dedup::Off };
+        let like_windows = Settings { dedup, exclude: String::new(), skip_installers: false, ..self.clone() };
+        like_windows.options(sources, dest, move_files)
+    }
     /// O Windows não diferencia maiúsculas, nem a barra no fim.
     pub fn is_favorite(&self, folder: &str) -> bool {
         self.favorites.iter().any(|f| same_folder(f, folder))
@@ -162,6 +205,14 @@ impl Settings {
             ("skip-installers", name(SWITCH, self.skip_installers)),
             ("exclude", &self.exclude.replace(char::is_control, " ")),
             ("verify", name(SWITCH, self.verify)),
+            ("queue", name(SWITCH, self.queue)),
+            ("explorer", name(SWITCH, self.explorer)),
+            ("explorer-menu", name(SWITCH, self.explorer_menu)),
+            ("explorer-duplicates", name(SWITCH, self.explorer_dedup)),
+            ("locked-files", name(SWITCH, self.locked_files)),
+            ("permissions", name(SWITCH, self.permissions)),
+            ("checksum", name(CHECKSUM, self.checksum)),
+            ("after", &self.after.replace(char::is_control, " ")),
             ("profile", name(PROFILE, self.profile)),
             ("startup", name(STARTUP, self.startup)),
             ("details", name(SWITCH, self.details)),
@@ -186,6 +237,14 @@ impl Settings {
                 "skip-installers" => set(SWITCH, value, &mut s.skip_installers),
                 "exclude" => s.exclude = value.into(),
                 "verify" => set(SWITCH, value, &mut s.verify),
+                "queue" => set(SWITCH, value, &mut s.queue),
+                "explorer" => set(SWITCH, value, &mut s.explorer),
+                "explorer-menu" => set(SWITCH, value, &mut s.explorer_menu),
+                "explorer-duplicates" => set(SWITCH, value, &mut s.explorer_dedup),
+                "locked-files" => set(SWITCH, value, &mut s.locked_files),
+                "permissions" => set(SWITCH, value, &mut s.permissions),
+                "checksum" => set(CHECKSUM, value, &mut s.checksum),
+                "after" => s.after = value.into(),
                 "profile" => set(PROFILE, value, &mut s.profile),
                 "startup" => set(STARTUP, value, &mut s.startup),
                 "details" => set(SWITCH, value, &mut s.details),
@@ -230,8 +289,15 @@ mod tests {
             purge: true,
             dedup: Dedup::Skip,
             exclude: "*.iso; temp".into(),
+            locked_files: false,
+            checksum: Some(Algorithm::Md5),
+            after: "echo fim".into(),
             startup: Startup::Window,
             details: false,
+            queue: false,
+            explorer: true,
+            explorer_menu: true,
+            explorer_dedup: true,
             file_list: true,
             review: true,
             history: false,
@@ -251,6 +317,11 @@ mod tests {
         assert!(o.skip_packages && o.skip_builds && !o.purge && o.exclude == ["a", "b"]);
         s.packages = Packages::Skip;
         assert!(s.options(vec![], "d".into(), true).purge && !s.options(vec![], "d".into(), false).purge);
+        let mut e = s.explorer_options(vec![], "d".into(), true);
+        assert!(e.purge && e.exclude.is_empty() && e.dedup == Dedup::Off);
+        s.explorer_dedup = true;
+        e = s.explorer_options(vec![], "d".into(), true);
+        assert_eq!(e.dedup, Dedup::Link);
         s.packages = Packages::Copy;
         let o = s.options(vec![], "d".into(), true);
         assert!(!o.skip_packages && !o.skip_builds && !o.purge);

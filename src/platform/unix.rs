@@ -50,6 +50,66 @@ impl Attrs {
     }
 }
 
+/// Copia dono e grupo, se for administrador, e as ACLs. Discos que não têm ACL ficam só com as
+/// permissões comuns.
+pub(crate) fn copy_security(from: &Path, to: &Path) -> io::Result<()> {
+    let m = from.symlink_metadata()?;
+    let _ = std::os::unix::fs::lchown(to, Some(m.uid()), Some(m.gid()));
+    for name in ACLS {
+        if let Some(acl) = read_acl(from, name)? {
+            write_acl(to, name, &acl)?;
+        }
+    }
+    Ok(())
+}
+/// Distingue arquivos com permissões diferentes, que não podem ser vinculados entre si.
+pub(crate) fn security_class(path: &Path) -> u32 {
+    let mut all = Vec::new();
+    if let Ok(m) = path.symlink_metadata() {
+        all.extend(m.uid().to_le_bytes());
+        all.extend(m.gid().to_le_bytes());
+    }
+    for name in ACLS {
+        all.extend(read_acl(path, name).ok().flatten().unwrap_or_default());
+    }
+    xxhash_rust::xxh3::xxh3_64(&all) as u32
+}
+/// ACL do arquivo e, em pastas, a que os itens novos recebem.
+const ACLS: [&std::ffi::CStr; 2] = [c"system.posix_acl_access", c"system.posix_acl_default"];
+#[cfg(target_os = "linux")]
+fn read_acl(path: &Path, name: &std::ffi::CStr) -> io::Result<Option<Vec<u8>>> {
+    let path = c_path(path)?;
+    let mut buf = vec![0u8; 64 << 10]; // limite do Linux para um atributo
+    // SAFETY: textos terminados em zero e tamanho do próprio buffer.
+    let n = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if let Ok(n) = usize::try_from(n) {
+        buf.truncate(n);
+        return Ok(Some(buf));
+    }
+    match io::Error::last_os_error() {
+        e if matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) => Ok(None),
+        e => Err(e),
+    }
+}
+#[cfg(target_os = "linux")]
+fn write_acl(path: &Path, name: &std::ffi::CStr, acl: &[u8]) -> io::Result<()> {
+    let path = c_path(path)?;
+    // SAFETY: como acima; a ACL vive durante a chamada.
+    let r = unsafe { libc::lsetxattr(path.as_ptr(), name.as_ptr(), acl.as_ptr().cast(), acl.len(), 0) };
+    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+#[cfg(not(target_os = "linux"))]
+fn read_acl(_: &Path, _: &std::ffi::CStr) -> io::Result<Option<Vec<u8>>> {
+    Ok(None)
+}
+#[cfg(not(target_os = "linux"))]
+fn write_acl(_: &Path, _: &std::ffi::CStr, _: &[u8]) -> io::Result<()> {
+    Ok(())
+}
+
+pub(crate) fn extra_streams(_: &File, _: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
 /// Fluxos extras são do NTFS; aqui não há nada a copiar.
 pub(crate) fn copy_streams(_: &File, _: &Path, _: &Path) -> bool {
     true
@@ -60,6 +120,23 @@ pub(crate) fn copy_streams(_: &File, _: &Path, _: &Path) -> bool {
 pub(crate) fn open_read(path: &Path) -> io::Result<File> {
     // NONBLOCK: se o arquivo virou um FIFO depois da leitura inicial, abrir não pode travar.
     OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path)
+}
+/// Abre para sobrescrever antes de excluir, sem passar por links.
+pub(crate) fn open_erase(path: &Path) -> io::Result<File> {
+    let open = || OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(path);
+    match open() {
+        // Um arquivo próprio marcado como somente leitura. `set_permissions` seguiria um link, mas
+        // quem chama já viu que é um arquivo comum.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            fs::set_permissions(path, Permissions::from_mode(0o600))?;
+            open()
+        }
+        r => r,
+    }
+}
+/// Quantos nomes (hardlinks) levam a este arquivo.
+pub(crate) fn link_count(file: &File) -> io::Result<u64> {
+    file.metadata().map(|m| m.nlink())
 }
 /// Cria um arquivo que ainda não existe, legível só pelo dono até receber as permissões finais.
 pub(crate) fn create_new(path: &Path) -> io::Result<File> {
@@ -189,8 +266,39 @@ pub(crate) fn remove_dir(path: &Path) -> io::Result<()> {
 pub(crate) fn is_disconnected(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
-        Some(libc::ENODEV | libc::ENXIO | libc::ESTALE | libc::ENOTCONN | libc::EHOSTDOWN | libc::ENETDOWN)
+        Some(
+            libc::ENODEV
+                | libc::ENXIO
+                | libc::ESTALE
+                | libc::ENOTCONN
+                | libc::ETIMEDOUT
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::ENETUNREACH
+        )
     )
+}
+/// Aqui um programa não impede os outros de ler um arquivo.
+pub(crate) fn is_locked(_: &io::Error) -> bool {
+    false
+}
+/// Instantâneos do disco, para ler arquivos em uso, só são tirados no Windows.
+pub(crate) fn local_root(_: &Path) -> Option<PathBuf> {
+    None
+}
+/// Não há auxiliar fora do Windows.
+pub fn run_helper() -> bool {
+    false
+}
+pub(crate) struct Shadow;
+impl Shadow {
+    pub fn create(_: &Path, _: &dyn Fn() -> bool) -> io::Result<Shadow> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    pub fn path(&self, original: &Path) -> Option<PathBuf> {
+        Some(original.into())
+    }
 }
 
 // ---------------------------------------------------------------- discos
@@ -201,6 +309,26 @@ pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
 
 fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
     std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| ErrorKind::InvalidInput.into())
+}
+/// Identifica o volume de um caminho por algo que não muda ao reconectar: o ponto de montagem com o
+/// UUID do disco ou o endereço da rede. O número do aparelho muda.
+#[cfg(target_os = "linux")]
+pub(crate) fn volume_key(path: &Path) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    let table = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let (point, fstype, source) = find_mount(&table, &path)?;
+    let id = if source.starts_with("/dev/") {
+        // Um disco arrancado pode continuar na lista por um tempo, mas o aparelho some.
+        let present = Path::new(&source).exists();
+        volume_uuid(&source).or_else(|| present.then(|| source.clone())).unwrap_or_default()
+    } else {
+        source
+    };
+    Some(format!("{point} {fstype} {id}"))
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn volume_key(path: &Path) -> Option<String> {
+    file_id(path).ok().map(|i| format!("{:x}", i.volume))
 }
 /// Espaço que o usuário atual pode ocupar.
 #[allow(clippy::unnecessary_cast)] // o tipo dos campos muda de um sistema para outro
