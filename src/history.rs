@@ -14,6 +14,9 @@ const MAX: usize = 500;
 /// Itens escolhidos guardados por operação.
 const SOURCES_MAX: usize = 200;
 
+/// Separa os destinos dentro do campo. `plain` garante que nenhum caminho o contém.
+const BETWEEN_DESTS: &str = "\u{1f}";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Copy,
@@ -44,8 +47,8 @@ pub struct Record {
     pub failed: u64,
     pub bytes: u64,
     pub seconds: f64,
-    /// Vazio em uma limpeza.
-    pub dest: PathBuf,
+    /// Um ou mais destinos. Vazio em uma limpeza.
+    pub dests: Vec<PathBuf>,
     /// Itens escolhidos. Pode ter menos que `source_count`.
     pub sources: Vec<PathBuf>,
     pub source_count: usize,
@@ -53,7 +56,10 @@ pub struct Record {
 impl Record {
     /// Todos os itens escolhidos foram guardados, então dá para fazer de novo?
     pub fn repeatable(&self) -> bool {
-        self.action != Action::Clean && !self.sources.is_empty() && self.sources.len() == self.source_count
+        self.action != Action::Clean
+            && !self.dests.is_empty()
+            && !self.sources.is_empty()
+            && self.sources.len() == self.source_count
     }
     fn encode(&self) -> String {
         let seconds = self.when.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -67,7 +73,7 @@ impl Record {
             self.bytes,
             self.seconds,
             self.source_count,
-            plain(&self.dest).unwrap_or_default(),
+            self.dests.iter().filter_map(|d| plain(d)).collect::<Vec<_>>().join(BETWEEN_DESTS),
         );
         // Um caminho que não cabe em texto fica de fora, e a operação deixa de poder ser repetida.
         for s in self.sources.iter().filter_map(|s| plain(s)).take(SOURCES_MAX) {
@@ -92,7 +98,7 @@ impl Record {
             bytes: next()?.parse().ok()?,
             seconds: next()?.parse().ok()?,
             source_count: next()?.parse().ok()?,
-            dest: next()?.into(),
+            dests: next()?.split(BETWEEN_DESTS).filter(|d| !d.is_empty()).map(PathBuf::from).collect(),
             sources: f.map(PathBuf::from).collect(),
         })
     }
@@ -146,7 +152,7 @@ mod tests {
             failed: 1,
             bytes: 5 << 40,
             seconds: 12.5,
-            dest: r"D:\ação".into(),
+            dests: vec![r"D:\ação".into(), r"E:\b; c".into()],
             sources: vec![r"C:\a b".into(), r"C:\c".into()],
             source_count: 2,
         }
@@ -155,7 +161,7 @@ mod tests {
     #[test]
     fn records_survive_and_bad_lines_do_not() {
         let mut clean = record(3);
-        (clean.action, clean.dest) = (Action::Clean, PathBuf::new());
+        (clean.action, clean.dests) = (Action::Clean, Vec::new());
         for r in [record(7), clean] {
             assert_eq!(Record::decode(r.encode().trim_end_matches('\n')), Some(r));
         }

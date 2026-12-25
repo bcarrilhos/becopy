@@ -22,6 +22,8 @@ pub enum Kind {
     /// Ficou de fora pelo filtro.
     Excluded,
     Duplicate,
+    /// Só informa, como o lugar em que o checksum foi gravado.
+    Info,
 }
 /// Linha do relatório: um arquivo e o que aconteceu com ele.
 #[derive(Clone, Debug)]
@@ -115,6 +117,7 @@ impl Plan {
     }
     /// Como [`Plan::scan`], somando em `found` o que vai encontrando.
     pub fn scan_counting(mut options: Options, cancel: &AtomicBool, found: &Found) -> io::Result<Plan> {
+        options.move_files &= !options.folders_only; // mover só as pastas esvaziaria a origem sem copiar
         options.verify |= options.move_files; // nunca apagar a origem sem conferir o destino
         options.dest = paths::full(&options.dest)?;
         let base = paths::nearest(&options.dest).to_path_buf();
@@ -149,6 +152,30 @@ impl Plan {
         Ok(plan)
     }
 
+    /// Um plano para cada destino de `options`. Só o primeiro pode mover: os outros são cópias
+    /// conferidas, que [`Group`](crate::Group) faz antes de mexer na origem.
+    pub fn scan_all(options: Options, cancel: &AtomicBool, found: &Found) -> io::Result<Vec<Plan>> {
+        let mut plans = Vec::new();
+        let mut seen = Vec::new();
+        for (i, d) in std::iter::once(&options.dest).chain(&options.also).enumerate() {
+            let real = name_key(paths::planned(&paths::full(d)?).as_os_str());
+            if seen.contains(&real) {
+                continue; // o mesmo destino escrito duas vezes
+            }
+            seen.push(real);
+            let mut o = Options { dest: d.clone(), also: Vec::new(), ..options.clone() };
+            if i > 0 {
+                o.verify |= o.move_files;
+                o.move_files = false;
+                o.purge = false;
+            }
+            // A mesma origem é lida de novo para cada destino, mas conta uma vez só na tela.
+            let ignored = Found::default();
+            plans.push(Plan::scan_counting(o, cancel, if i == 0 { found } else { &ignored })?);
+        }
+        Ok(plans)
+    }
+
     pub fn options(&self) -> &Options {
         &self.options
     }
@@ -181,10 +208,25 @@ impl Plan {
     /// Bytes que faltam no destino, se faltarem. Não conta arquivos que já existem, porque ainda
     /// não se sabe quais serão substituídos, nem o que será apenas renomeado.
     pub fn missing_space(&self) -> Option<u64> {
-        let new = self.files.iter().filter(|f| !f.exists && !self.renames(f.root));
-        let need: u64 = new.map(|f| f.size).sum();
-        let free = platform::free_space(paths::nearest(&self.options.dest))?;
-        need.checked_sub(free).filter(|n| *n > 0)
+        Plan::missing_space_for(std::slice::from_ref(self)).map(|m| m.1)
+    }
+    /// Como [`Plan::missing_space`], somando os planos que gravam no mesmo volume. Devolve também o
+    /// destino em que falta.
+    pub fn missing_space_for(plans: &[Plan]) -> Option<(&Path, u64)> {
+        let mut needs: Vec<(Option<u64>, &Path, u64)> = Vec::new();
+        for p in plans {
+            let new = p.files.iter().filter(|f| !f.exists && !p.renames(f.root));
+            let need: u64 = new.map(|f| f.size).sum();
+            let volume = platform::file_id(paths::nearest(&p.options.dest)).ok().map(|i| i.volume);
+            match needs.iter_mut().find(|n| volume.is_some() && n.0 == volume) {
+                Some(n) => n.2 += need,
+                None => needs.push((volume, &p.options.dest, need)),
+            }
+        }
+        needs.into_iter().find_map(|(_, dest, need)| {
+            let free = platform::free_space(paths::nearest(dest))?;
+            need.checked_sub(free).filter(|n| *n > 0).map(|n| (dest, n))
+        })
     }
     /// Mover dentro do mesmo disco só troca nomes, e termina na hora.
     pub(crate) fn only_renames(&self) -> bool {
@@ -201,6 +243,12 @@ impl Plan {
         copied().count() >= FILES || copied().map(|f| f.size).sum::<u64>() >= BYTES
     }
 
+    pub(crate) fn remove_paths(&mut self, out: &HashSet<PathBuf>) {
+        if !out.is_empty() {
+            let unwanted: Vec<bool> = self.files.iter().map(|f| out.contains(&f.src)).collect();
+            self.remove(|i| unwanted[i]);
+        }
+    }
     /// Tira do plano os arquivos que a pessoa não quer, pela posição. As pastas que ficariam vazias
     /// por causa disso também saem; as que já estavam vazias na origem continuam.
     pub(crate) fn remove(&mut self, unwanted: impl Fn(usize) -> bool) {
@@ -286,6 +334,9 @@ impl Plan {
             failed: false,
         });
         if !meta.is_dir() {
+            if self.options.folders_only {
+                return;
+            }
             if !meta.is_file() && !meta.is_symlink() {
                 return self.warn(&src, SPECIAL_SKIPPED);
             }
@@ -451,6 +502,9 @@ fn read_dir(t: &Task, o: &Options, cancel: &AtomicBool, out: &mut Part) -> Vec<T
                 continue;
             }
         };
+        if o.folders_only && !meta.is_dir() {
+            continue;
+        }
         let name = e.file_name();
         let (src, dst) = (t.src.join(&name), t.dst.join(&name));
         if t.filter {

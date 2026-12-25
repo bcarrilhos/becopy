@@ -3,12 +3,17 @@
 //! A leitura, as perguntas e a cópia correm em uma thread própria. A interface só consulta
 //! [`Operation::status`] de tempos em tempos e responde quando a etapa é uma pergunta.
 
+use crate::checksum::{self, Algorithm};
+use crate::error::describe;
 use crate::packages::{self, Package};
 use crate::plan::Found;
 use crate::queue::{Queue, Ticket};
 use crate::text::{bytes, plural};
-use crate::{Disk, FileList, Issue, Job, Kind, Options, Plan, Policy, Profile, Sample, Snapshot};
-use std::path::PathBuf;
+use crate::{
+    Disk, FileList, Group, Issue, Kind, Options, Plan, Policy, Profile, Progress, Sample, Snapshot, after,
+    erase,
+};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -30,6 +35,10 @@ pub enum Stage {
     AskConflicts,
     /// Pronta, esperando a vez na fila. [`Operation::start_now`] passa na frente.
     Waiting,
+    /// Espera [`Operation::answer_erase`].
+    AskErase,
+    /// Gerando ou conferindo checksums, ou sobrescrevendo arquivos.
+    Working,
     Copying,
     /// Excluindo pastas de pacotes.
     Purging,
@@ -82,6 +91,12 @@ pub enum Request {
     },
     /// Localiza as pastas de pacotes e exclui depois da confirmação.
     Clean { roots: Vec<PathBuf>, builds: bool },
+    /// Gera um arquivo de checksum ao lado do primeiro item.
+    Hash { roots: Vec<PathBuf>, algorithm: Algorithm },
+    /// Confere os arquivos listados em um arquivo de checksum.
+    Check { file: PathBuf },
+    /// Exclusão segura, depois da confirmação.
+    Erase { roots: Vec<PathBuf>, passes: u32 },
 }
 impl Request {
     pub fn is_clean(&self) -> bool {
@@ -96,15 +111,18 @@ enum Answer {
     Packages(PackageChoice),
     Policy(Policy),
     Reviewed,
+    Erase(bool),
     Continue,
 }
 #[derive(Default)]
 struct State {
     status: Status,
     answer: Option<Answer>,
-    job: Option<Arc<Job>>,
+    job: Option<Arc<Group>>,
     /// Lista em revisão. Durante a cópia, quem tem a lista é `job`.
     files: Option<Arc<FileList>>,
+    /// Andamento de um trabalho que não é cópia.
+    work: Option<Arc<Progress>>,
     /// Relatório até o começo da cópia. Depois, quem tem o relatório é `job`.
     issues: Vec<Issue>,
     profile: Profile,
@@ -136,7 +154,7 @@ impl Operation {
     pub fn start_in(queue: &Arc<Queue>, request: Request, wait: bool) -> Operation {
         let profile = match &request {
             Request::Copy { options, .. } => options.profile,
-            Request::Clean { .. } => Profile::default(),
+            _ => Profile::default(),
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(State { profile, now: !wait, ..Default::default() }),
@@ -152,6 +170,9 @@ impl Operation {
         o.spawn(move |s| match request {
             Request::Copy { options, ask_packages, review } => s.copy(options, ask_packages, review),
             Request::Clean { roots, builds } => s.clean(&roots, builds),
+            Request::Hash { roots, algorithm } => s.hash(&roots, algorithm),
+            Request::Check { file } => s.check(&file),
+            Request::Erase { roots, passes } => s.erase(&roots, passes),
         });
         o
     }
@@ -179,24 +200,33 @@ impl Operation {
     }
     /// Linhas do relatório a partir de uma posição, para a interface buscar só as novas.
     pub fn issues(&self, from: usize) -> Vec<Issue> {
-        let (job, own) = {
+        let (job, work, own) = {
             let s = self.shared.lock();
-            (s.job.clone(), s.issues.clone())
+            (s.job.clone(), s.work.clone(), s.issues.clone())
         };
-        let mut all = job.map_or(own, |j| j.issues());
+        let mut all = match (job, work) {
+            (Some(j), _) => {
+                // O que veio depois da cópia, como o comando do fim, está na lista daqui.
+                let mut all = j.issues();
+                all.extend(own);
+                all
+            }
+            (_, Some(w)) => w.issues().into_iter().chain(own).collect(),
+            _ => own,
+        };
         all.drain(..from.min(all.len()));
         all
     }
     /// Arquivos da operação, na revisão ou durante a cópia. Uma nova tentativa tem uma lista nova.
     pub fn files(&self) -> Option<Arc<FileList>> {
         let s = self.shared.lock();
-        s.job.as_ref().map(|j| j.files()).or_else(|| s.files.clone())
+        s.job.as_ref().and_then(|j| j.files()).or_else(|| s.files.clone())
     }
-    /// Pula arquivos durante a cópia, pela posição na lista.
-    pub fn skip_files(&self, ids: &[usize]) {
+    /// Pula arquivos durante a cópia, pela posição em `list`, que veio de [`Operation::files`].
+    pub fn skip_files(&self, list: &FileList, ids: &[usize]) {
         let job = self.shared.lock().job.clone();
         if let Some(j) = job {
-            j.skip_files(ids);
+            j.skip_files(list, ids);
         }
     }
     /// Na revisão, tira arquivos da lista ou os devolve.
@@ -216,9 +246,18 @@ impl Operation {
     pub fn answer_conflicts(&self, policy: Policy) {
         self.shared.answer(Stage::AskConflicts, Answer::Policy(policy));
     }
+    pub fn answer_erase(&self, yes: bool) {
+        self.shared.answer(Stage::AskErase, Answer::Erase(yes));
+    }
     /// Pausa ou continua. Se a operação parou por um aviso, continuar é seguir assim mesmo.
     pub fn pause(&self, on: bool) {
-        let job = self.shared.lock().job.clone();
+        let (job, work) = {
+            let s = self.shared.lock();
+            (s.job.clone(), s.work.clone())
+        };
+        if let Some(w) = work {
+            return w.pause(on);
+        }
         match job {
             Some(j) => j.pause(on),
             None if !on => self.shared.answer(Stage::Copying, Answer::Continue),
@@ -240,6 +279,9 @@ impl Operation {
         if let Some(j) = &s.job {
             j.cancel();
         }
+        if let Some(w) = &s.work {
+            w.cancel();
+        }
         self.shared.answered.notify_all();
     }
     pub fn set_profile(&self, profile: Profile) {
@@ -259,7 +301,10 @@ impl Operation {
             return false;
         }
         let job = self.shared.lock().job.clone();
-        let Some(plan) = job.and_then(|j| j.retry_plan()) else { return false };
+        let plans = job.map_or(Vec::new(), |j| j.retry_plans());
+        if plans.is_empty() {
+            return false;
+        }
         self.join();
         {
             let mut s = self.shared.lock();
@@ -269,7 +314,7 @@ impl Operation {
         }
         self.spawn(move |s| {
             if s.wait_turn() {
-                s.execute(plan);
+                s.execute(plans);
             }
         });
         true
@@ -351,9 +396,9 @@ impl Shared {
     }
 
     fn status(&self) -> Status {
-        let (mut status, job, issues) = {
+        let (mut status, job, work, issues) = {
             let s = self.lock();
-            (s.status.clone(), s.job.clone(), s.issues.len())
+            (s.status.clone(), s.job.clone(), s.work.clone(), s.issues.len())
         };
         status.issue_count = issues;
         status.copy.cancelled = self.cancelled();
@@ -363,6 +408,18 @@ impl Shared {
             if status.stage == Stage::Copying && status.copy.purging {
                 status.stage = Stage::Purging;
             }
+        } else if let Some(w) = work {
+            let get = |n: &AtomicU64| n.load(Relaxed);
+            let c = &mut status.copy;
+            c.files_total = get(&w.files_total);
+            c.bytes_total = get(&w.bytes_total);
+            c.files_done = get(&w.files_done);
+            c.files_failed += get(&w.files_failed);
+            c.bytes_done = get(&w.bytes_done).min(c.bytes_total);
+            (c.work_total, c.work_done) = (c.bytes_total, c.bytes_done);
+            c.current = w.current();
+            c.paused = w.paused();
+            c.finished = status.stage == Stage::Done;
         } else if status.stage == Stage::Reading {
             let f = self.found.lock().unwrap_or_else(|e| e.into_inner());
             status.copy.files_total = f.files.load(Relaxed);
@@ -376,10 +433,11 @@ impl Shared {
     // ------------------------------------------------------------ cópia
 
     fn copy(&self, options: Options, ask_packages: bool, review: bool) {
-        let Some(mut plan) = self.scan(options) else { return };
-        if ask_packages && plan.packages().next().is_some() {
-            let summary = self.summarize(&plan);
-            let total = plan.byte_count() + summary.bytes;
+        let Some(mut plans) = self.scan(options.clone()) else { return };
+        // A origem é a mesma em todos os destinos, então os pacotes também.
+        if ask_packages && plans[0].packages().next().is_some() {
+            let summary = self.summarize(&plans[0]);
+            let total = plans[0].byte_count() + summary.bytes;
             let answer = self.ask(|s| {
                 s.stage = Stage::AskPackages;
                 s.packages = summary;
@@ -387,49 +445,52 @@ impl Shared {
             });
             match answer {
                 Some(Answer::Packages(PackageChoice::Include)) => {
-                    let everything =
-                        Options { skip_packages: false, skip_builds: false, ..plan.options().clone() };
+                    let everything = Options { skip_packages: false, skip_builds: false, ..options };
                     let Some(p) = self.scan(everything) else { return };
-                    plan = p;
+                    plans = p;
                 }
-                Some(Answer::Packages(choice)) => plan.set_purge(choice == PackageChoice::Purge),
+                // Só exclui da origem o plano que move.
+                Some(Answer::Packages(choice)) => plans[0].set_purge(choice == PackageChoice::Purge),
                 _ => return,
             }
         }
-        if review && plan.file_count() > 0 {
-            let files = Arc::new(FileList::new(&plan));
+        // Os arquivos são os mesmos em todos os destinos, então a lista também.
+        if review && plans[0].file_count() > 0 {
+            let files = Arc::new(FileList::new(&plans[0]));
             self.lock().files = Some(files.clone());
             let answer = self.ask(|s| s.stage = Stage::Review);
             if answer.is_none() {
                 return;
             }
-            plan.remove(|i| files.unwanted(i));
+            let out = files.unwanted_paths(0..files.len());
+            plans.iter_mut().for_each(|p| p.remove_paths(&out));
         }
-        let conflicts = plan.conflict_count() as u64;
+        let files: u64 = plans.iter().map(|p| p.file_count() as u64).sum();
+        let conflicts: u64 = plans.iter().map(|p| p.conflict_count() as u64).sum();
         if conflicts > 0 {
-            let files = plan.file_count() as u64;
             let answer = self.ask(|s| {
                 s.stage = Stage::AskConflicts;
                 s.conflicts = conflicts;
                 s.copy.files_total = files;
             });
-            let Some(Answer::Policy(p)) = answer else { return };
-            plan.set_policy(p);
+            let Some(Answer::Policy(policy)) = answer else { return };
+            plans.iter_mut().for_each(|p| p.set_policy(policy));
         }
-        let (files, size) = (plan.file_count() as u64, plan.byte_count());
+        let size = plans.iter().map(|p| p.byte_count()).sum();
         {
             let c = &mut self.lock().status.copy;
             (c.files_total, c.bytes_total) = (files, size);
         }
-        if plan.only_renames() {
+        if plans.iter().all(|p| p.only_renames()) {
             self.lock().now = true;
         }
         if !self.wait_turn() {
             return;
         }
         // Só agora, porque as operações anteriores também ocupam o destino.
-        if let Some(n) = plan.missing_space() {
-            let notice = format!("Faltam {} no destino. Libere espaço ou continue assim mesmo.", bytes(n));
+        if let Some((dest, n)) = Plan::missing_space_for(&plans) {
+            let place = if plans.len() > 1 { format!("em {}", dest.display()) } else { "no destino".into() };
+            let notice = format!("Faltam {} {place}. Libere espaço ou continue assim mesmo.", bytes(n));
             let answer = self.ask(|s| {
                 s.stage = Stage::Copying;
                 s.copy = Snapshot {
@@ -445,20 +506,19 @@ impl Shared {
                 return;
             }
         }
-        self.execute(plan);
+        self.execute(plans);
     }
-    /// Lê as origens. `None` se foi cancelada ou se o destino é inválido.
-    fn scan(&self, options: Options) -> Option<Plan> {
+    /// Lê as origens, uma vez para cada destino. `None` se foi cancelada ou se um destino é inválido.
+    fn scan(&self, options: Options) -> Option<Vec<Plan>> {
         let found = self.start_reading();
         let dest = options.dest.clone();
-        let plan = Plan::scan_counting(options, &self.cancel, &found)
+        let plans = Plan::scan_all(options, &self.cancel, &found)
             .map_err(|e| self.error(dest, format!("Destino inválido: {e}")))
             .ok()?;
         let mut s = self.lock();
-        s.status.disks = Some(plan.disks());
-        s.issues = plan.issues.clone();
+        s.status.disks = Some(plans[0].disks());
         drop(s);
-        (!self.cancelled()).then_some(plan)
+        (!self.cancelled()).then_some(plans)
     }
     fn summarize(&self, plan: &Plan) -> PackageSummary {
         let measured = plan.packages().map(|p| {
@@ -467,23 +527,72 @@ impl Shared {
         });
         summary(&measured.collect::<Vec<_>>())
     }
-    /// Executa o plano até o fim. Também usada na nova tentativa.
-    fn execute(&self, plan: Plan) {
-        {
+    /// Executa os planos até o fim. Também usada na nova tentativa.
+    fn execute(&self, plans: Vec<Plan>) {
+        let mover = plans.iter().find(|p| p.options().move_files).or(plans.first());
+        let Some(options) = mover.map(|p| p.options().clone()) else { return };
+        let group = {
             let mut s = self.lock();
             if self.cancelled() {
                 return;
             }
-            let job = Job::start(plan);
-            job.set_profile(s.profile);
-            s.job = Some(Arc::new(job));
+            let group = Arc::new(Group::start(plans));
+            group.set_profile(s.profile);
+            s.issues.clear(); // o relatório da leitura já está nos planos
+            s.job = Some(group.clone());
             s.files = None;
             s.status.stage = Stage::Copying;
+            group
+        };
+        group.wait();
+        // A janela não espera o comando terminar: ele pode abrir um programa.
+        if let Some(Err(e)) = after::start(&options, &group.snapshot(), true) {
+            let msg = format!("O comando do fim não pôde ser iniciado: {e}");
+            self.lock().issues.push(Issue { path: PathBuf::new(), msg, kind: Kind::Warning });
         }
-        let job = self.lock().job.clone();
-        if let Some(j) = job {
-            j.wait();
+    }
+
+    // ------------------------------------------------------------ checksums e exclusão segura
+
+    fn start_work(&self, stage: Stage) -> Arc<Progress> {
+        let work = Arc::new(Progress::default());
+        let mut s = self.lock();
+        if self.cancelled() {
+            work.cancel();
         }
+        s.work = Some(work.clone());
+        s.status.stage = stage;
+        work
+    }
+    fn hash(&self, roots: &[PathBuf], algorithm: Algorithm) {
+        let work = self.start_work(Stage::Working);
+        match checksum::create(roots, None, algorithm, &work) {
+            Ok(Some(path)) => work.note(&path, "Checksums gravados aqui", Kind::Info),
+            Ok(None) if work.cancelled() || work.files_failed.load(Relaxed) > 0 => {}
+            Ok(None) => work.note(&roots[0], "Não há arquivos para ler", Kind::Warning),
+            Err(e) => work.fail(&roots[0], format!("Não foi possível gravar os checksums: {}", describe(&e))),
+        }
+    }
+    fn check(&self, file: &Path) {
+        let work = self.start_work(Stage::Working);
+        if let Err(e) = checksum::check(file, &work) {
+            work.fail(file, format!("Não foi possível conferir: {}", describe(&e)));
+        }
+    }
+    fn erase(&self, roots: &[PathBuf], passes: u32) {
+        let work = self.start_work(Stage::Reading);
+        let accepted = erase::list(roots, &work);
+        if accepted.is_empty() || work.cancelled() {
+            return;
+        }
+        let answer = self.ask(|s| s.stage = Stage::AskErase);
+        if !matches!(answer, Some(Answer::Erase(true))) {
+            // Nada foi feito, então também não há relatório: conta como cancelar.
+            self.cancel.store(true, Relaxed);
+            return;
+        }
+        self.lock().status.stage = Stage::Working;
+        erase::run(&accepted, passes, &work);
     }
 
     // ------------------------------------------------------------ limpeza

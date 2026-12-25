@@ -10,11 +10,13 @@
 //! lidos em paralelo e gravados em ordem, para o disco não preencher buracos com zeros.
 
 use crate::buffer::{Buffer, PAGE};
-use crate::error::{Cause, Failure, Reaction};
+use crate::checksum::{self, Hasher};
+use crate::error::{Cause, Failure, Reaction, may_be_lost};
 use crate::eta::Eta;
 use crate::files::{FileList, FileState};
+use crate::place::Places;
 use crate::plan::{Dir, Entry, Issue, Kind, PackageDir, Plan, Root};
-use crate::platform::{self, Attrs, read_full, write_full};
+use crate::platform::{self, Attrs, Shadow, read_full, write_full};
 use crate::tuner::{self, Shape, Tuner};
 use crate::{Dedup, Options, Policy, Profile, packages, paths};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -35,6 +37,11 @@ const PROBE: usize = 64 * 1024;
 const HISTORY_MAX: usize = 1000;
 /// Diferença de datas que ainda conta como igual. É a precisão do FAT.
 const TOLERANCE: Duration = Duration::from_secs(2);
+/// Intervalo entre as consultas a um disco ou rede que sumiu.
+const PROBE_EVERY: Duration = Duration::from_secs(2);
+/// Tentativas quando o erro é de conexão, mas o disco responde.
+const FLAKY_TRIES: u32 = 5;
+const LOST: &str = "O disco ou a rede parou de responder. A cópia continua sozinha quando ele voltar.";
 
 /// Retrato de uma operação em um instante.
 #[derive(Clone, Debug, Default)]
@@ -44,6 +51,11 @@ pub struct Snapshot {
     pub paused: bool,
     /// Motivo de uma pausa feita pelo próprio motor, como disco cheio.
     pub notice: Option<String>,
+    /// Está esperando um disco ou a rede voltar. `paused` também fica ligado.
+    pub reconnecting: bool,
+    /// Arquivos em uso à espera do instantâneo do disco, que pode depender de permissão de
+    /// administrador.
+    pub unlocking: u64,
     pub bytes_total: u64,
     pub bytes_done: u64,
     /// Cópia mais conferência, para o progresso.
@@ -101,7 +113,9 @@ impl Job {
         let mut s = self.inner.lock();
         s.paused = on;
         if !on {
+            // Continuar também encerra a espera por um disco: se ele não voltou, ela recomeça.
             s.notice = None;
+            s.lost = None;
         }
         self.inner.wake.notify_all();
     }
@@ -190,6 +204,15 @@ struct Item {
     /// Este item é o primeiro com este conteúdo, e outros podem estar esperando por ele.
     lead: Option<Key>,
     tries: u32,
+    /// Onde ler o conteúdo, se for de um instantâneo do disco e não da própria origem.
+    shadow: Option<PathBuf>,
+    /// Hash para o arquivo de checksum, quando pedido.
+    sum: Option<String>,
+}
+impl Item {
+    fn source(&self) -> &Path {
+        self.shadow.as_deref().unwrap_or(&self.file.src)
+    }
 }
 /// Como o arquivo pronto recebe o nome definitivo.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -222,6 +245,8 @@ struct Copied {
     hash: u128,
     size: u64,
     attrs: Attrs,
+    class: u32,
+    sum: Option<String>,
 }
 enum Claim {
     First,
@@ -247,6 +272,8 @@ struct Big {
     /// Hash de cada bloco. Na conferência, `expected` guarda os da cópia.
     hashes: Mutex<Vec<u128>>,
     expected: Vec<u128>,
+    /// Hash para o arquivo de checksum. Só na cópia, que grava os blocos em ordem.
+    hasher: Mutex<Option<Hasher>>,
     /// Bytes já somados aos contadores, para desfazer se o arquivo falhar.
     copied: AtomicU64,
     checked: AtomicU64,
@@ -271,6 +298,8 @@ enum Task {
     Small(Item),
     Open(Item),
     Chunk(Arc<Big>, u64),
+    /// Tira instantâneos dos discos e devolve à fila os arquivos que estavam em uso.
+    Unlock(Vec<(Item, Failure)>),
 }
 
 struct State {
@@ -300,6 +329,13 @@ struct State {
     stop: bool,
     paused: bool,
     notice: Option<String>,
+    /// Raiz em que se percebeu que um disco ou a rede sumiu. Ninguém copia até ele voltar.
+    lost: Option<usize>,
+    /// Arquivos que outro programa está usando. Ficam para o fim.
+    locked: Vec<(Item, Failure)>,
+    unlocking: u64,
+    /// Caminho no destino e hash de cada arquivo copiado, para o arquivo de checksum.
+    sums: Vec<(PathBuf, String)>,
     speed: f64,
     remaining: Option<f64>,
     seconds: f64,
@@ -324,6 +360,13 @@ struct Inner {
     finished: AtomicBool,
     /// O destino aceita hardlinks? Desligado na primeira recusa.
     links: AtomicBool,
+    /// O destino guarda permissões? Desligado na primeira recusa.
+    secure: AtomicBool,
+    places: Arc<Places>,
+    /// Arquivos incompletos que não puderam ser apagados, em geral porque o disco sumiu.
+    orphans: Mutex<Vec<PathBuf>>,
+    /// Instantâneos em uso. Somem quando a cópia termina.
+    shadows: Mutex<Vec<Shadow>>,
 }
 
 type Outcome<T = ()> = Result<T, Failure>;
@@ -351,6 +394,10 @@ impl Inner {
             stop: false,
             paused: false,
             notice: None,
+            lost: None,
+            locked: Vec::new(),
+            unlocking: 0,
+            sums: Vec::new(),
             speed: 0.0,
             remaining: None,
             seconds: 0.0,
@@ -374,6 +421,10 @@ impl Inner {
             cancelled: AtomicBool::new(plan.cancelled),
             finished: AtomicBool::new(false),
             links: AtomicBool::new(true),
+            secure: AtomicBool::new(plan.options.permissions),
+            places: Arc::new(Places::of(&plan.options.dest, plan.roots.iter().map(|r| r.src.as_path()))),
+            orphans: Mutex::default(),
+            shadows: Mutex::default(),
         }
     }
     /// Um pânico em outra thread cancela a operação (ver `worker`), então o estado continua útil.
@@ -408,9 +459,11 @@ impl Inner {
         }
         if ready {
             self.finish_dirs(&mut plan.dirs);
+            self.write_sums(&plan.roots);
         }
         let mut s = self.lock();
         s.speed = 0.0;
+        s.lost = None;
         s.leftover = self.leftover(&mut s, plan);
         drop(s);
         self.finished.store(true, Relaxed);
@@ -477,7 +530,7 @@ impl Inner {
             if self.is_cancelled() {
                 return true;
             }
-            match platform::create_dir(&d.dst) {
+            match self.insist(d.root, || platform::create_dir(&d.dst)) {
                 Ok(()) => d.made = true,
                 // Alguém criou a pasta depois da leitura. Não é nossa, então as datas ficam.
                 Err(e) if e.kind() == ErrorKind::AlreadyExists && is_real_dir(&d.dst) => d.create = false,
@@ -505,7 +558,16 @@ impl Inner {
             for f in files {
                 let rename = plan.renames(f.root);
                 let dedup = self.options.dedup != Dedup::Off && !rename && !f.link && f.size >= DEDUP_MIN;
-                let item = Item { file: f, rename, dedup, placement: Placement::New, lead: None, tries: 0 };
+                let item = Item {
+                    file: f,
+                    rename,
+                    dedup,
+                    placement: Placement::New,
+                    lead: None,
+                    tries: 0,
+                    shadow: None,
+                    sum: None,
+                };
                 self.enqueue(&mut s, item);
             }
             s.cap = limit(0);
@@ -531,9 +593,88 @@ impl Inner {
         for a in left {
             if let Ok(Big { out: Some(o), .. }) = Arc::try_unwrap(a.big) {
                 drop(o.file);
-                let _ = platform::remove_file(&o.tmp);
+                self.discard(&o.tmp);
             }
         }
+        self.shadows.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let lost = self.lock().lost.is_some();
+        for p in self.sweep(lost) {
+            let msg = "Sobrou um arquivo incompleto, que não pôde ser apagado";
+            self.issue(&p, msg, Kind::Error);
+        }
+    }
+
+    // ------------------------------------------------------------ disco ou rede que some
+
+    /// Marca que um disco sumiu. As threads param de pegar trabalho até ele voltar.
+    fn lose(&self, s: &mut State, root: usize) {
+        s.lost = Some(root);
+        s.notice.get_or_insert_with(|| LOST.into());
+        self.wake.notify_all();
+    }
+    /// Consulta os discos em outra thread, porque a resposta de uma rede caída pode levar um minuto
+    /// e o cancelamento não pode esperar por ela.
+    fn places_back(&self, root: usize) -> bool {
+        let (send, answer) = std::sync::mpsc::channel();
+        let places = self.places.clone();
+        std::thread::spawn(move || send.send(places.present(root)));
+        loop {
+            match answer.recv_timeout(Duration::from_millis(50)) {
+                Ok(back) => return back,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !self.is_cancelled() => {}
+                Err(_) => return false,
+            }
+        }
+    }
+    /// O disco voltou: apaga o que ficou pela metade e só então libera as threads.
+    fn regain(&self) {
+        self.sweep(false);
+        let mut s = self.lock();
+        s.lost = None;
+        if s.notice.as_deref() == Some(LOST) {
+            s.notice = None;
+        }
+        self.wake.notify_all();
+    }
+    /// Repete `f` enquanto ela falhar porque um disco sumiu, esperando ele voltar.
+    fn insist<T>(&self, root: usize, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        loop {
+            let e = match f() {
+                Err(e) if may_be_lost(&e) && !self.places.present(root) => e,
+                r => return r,
+            };
+            let mut s = self.lock();
+            self.lose(&mut s, root);
+            drop(s);
+            loop {
+                let start = Instant::now();
+                while start.elapsed() < PROBE_EVERY && self.lock().lost.is_some() {
+                    if self.is_cancelled() {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if self.lock().lost.is_none() {
+                    break;
+                }
+                if self.places_back(root) {
+                    self.regain();
+                    break;
+                }
+            }
+        }
+    }
+    /// Apaga um arquivo que ficou incompleto. Se não der, guarda para apagar depois.
+    fn discard(&self, path: &Path) {
+        if platform::remove_file(path).is_err() {
+            self.orphans.lock().unwrap_or_else(|e| e.into_inner()).push(path.into());
+        }
+    }
+    /// Tenta de novo apagar os incompletos. Devolve os que sobraram; com o disco fora, todos.
+    fn sweep(&self, lost: bool) -> Vec<PathBuf> {
+        let mut all = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|p| lost || platform::remove_file_if_exists(p).is_err());
+        all.clone()
     }
     fn spawn_workers(self: &Arc<Self>, s: &mut State) {
         while s.workers.len() < s.target {
@@ -555,6 +696,7 @@ impl Inner {
         let mut tuner = Tuner::new();
         let mut eta = Eta::default();
         let mut last = Instant::now();
+        let mut probed = Instant::now();
         let work = || self.n.copied.load(Relaxed) + self.n.checked.load(Relaxed);
         let (mut bytes, mut files) = (work(), self.n.done.load(Relaxed));
         let mut s = self.lock();
@@ -562,6 +704,19 @@ impl Inner {
             s = self.done.wait_timeout(s, Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner()).0;
             let dt = last.elapsed().as_secs_f64();
             let ending = s.stop || self.is_cancelled();
+            match s.lost {
+                None => probed = Instant::now(),
+                Some(root) if probed.elapsed() >= PROBE_EVERY && !ending => {
+                    drop(s);
+                    if self.places_back(root) {
+                        self.regain();
+                    }
+                    probed = Instant::now();
+                    s = self.lock();
+                    continue;
+                }
+                _ => {}
+            }
             if dt < 0.1 && !ending {
                 continue;
             }
@@ -571,7 +726,7 @@ impl Inner {
             let bps = b.saturating_sub(bytes) as f64 / dt.max(0.001);
             let fps = f.saturating_sub(files) as f64 / dt.max(0.001);
             (bytes, files) = (b, f);
-            if s.paused {
+            if s.paused || s.lost.is_some() {
                 s.speed = 0.0;
                 continue;
             }
@@ -637,9 +792,54 @@ impl Inner {
         for d in dirs {
             if let (true, Some(a)) = (d.made, &d.attrs) {
                 a.apply_dir(&d.dst);
+                self.copy_security(&d.src, &d.dst);
             }
             if self.options.move_files && !self.is_cancelled() {
                 let _ = platform::remove_dir(&d.src); // falha se não estiver vazia, e é o que se quer
+            }
+        }
+    }
+
+    /// Permissões, se pedidas. Perdê-las não invalida a cópia, mas precisa aparecer no relatório.
+    fn copy_security(&self, from: &Path, to: &Path) {
+        if !self.secure.load(Relaxed) {
+            return;
+        }
+        match platform::copy_security(from, to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::Unsupported => {
+                if self.secure.swap(false, Relaxed) {
+                    let msg = "Este destino não guarda permissões; os arquivos foram copiados sem elas";
+                    self.issue(&self.options.dest, msg, Kind::Warning);
+                }
+            }
+            Err(e) => {
+                let msg = format!("Copiado, mas sem as permissões: {}", crate::error::describe(&e));
+                self.issue(from, msg, Kind::Warning);
+            }
+        }
+    }
+    /// Distingue arquivos de mesmo conteúdo que não podem ser vinculados entre si.
+    fn link_class(&self, item: &Item) -> u32 {
+        let own = item.file.attrs.link_class();
+        if self.options.permissions { own ^ platform::security_class(item.source()) } else { own }
+    }
+
+    /// Grava no destino o arquivo de checksum do que foi copiado.
+    fn write_sums(&self, roots: &[Root]) {
+        let sums = std::mem::take(&mut self.lock().sums);
+        let Some(algorithm) = self.options.checksum.filter(|_| !sums.is_empty() && !self.is_cancelled())
+        else {
+            return;
+        };
+        let dest = &self.options.dest;
+        let named = if let [one] = roots { &one.dst } else { dest };
+        match checksum::write(&dest.join(checksum::file_name(named, algorithm)), sums) {
+            Ok(path) => self.issue(&path, "Checksums dos arquivos copiados", Kind::Info),
+            Err(e) => {
+                self.n.failed.fetch_add(1, Relaxed);
+                let msg = Failure::io("Não foi possível gravar os checksums")(e).message();
+                self.issue(dest, msg, Kind::Error);
             }
         }
     }
@@ -666,12 +866,18 @@ impl Inner {
                 return None;
             }
             if s.busy == 0 && s.small.is_empty() && s.big.is_empty() && s.active.is_empty() {
+                if !s.locked.is_empty() {
+                    // Só agora, para a pergunta de administrador aparecer uma vez e não segurar o resto.
+                    s.busy += 1;
+                    s.unlocking = s.locked.len() as u64;
+                    return Some(Task::Unlock(std::mem::take(&mut s.locked)));
+                }
                 s.stop = true;
                 self.wake.notify_all();
                 self.done.notify_all();
                 return None;
             }
-            if id < s.target && !s.paused {
+            if id < s.target && !s.paused && s.lost.is_none() {
                 let task = self.pick(&mut s);
                 if task.is_some() {
                     s.busy += 1;
@@ -718,7 +924,7 @@ impl Inner {
                     self.buffers.fetch_add(self.shape.chunk as u64, Relaxed);
                 }
             }
-            let big = !matches!(task, Task::Small(_));
+            let big = !matches!(task, Task::Small(_) | Task::Unlock(_));
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &mut buffer {
                 Some(b) => self.perform(task, b),
                 None => self.give_back(task),
@@ -748,6 +954,7 @@ impl Inner {
                 self.lock().opening -= 1;
             }
             Task::Chunk(big, i) => self.do_chunk(&big, i, buf),
+            Task::Unlock(items) => self.unlock(items),
         }
     }
     /// Sem memória para o buffer: devolve o trabalho e usa menos threads.
@@ -757,6 +964,7 @@ impl Inner {
             s.target = (s.target / 2).max(1);
             match task {
                 Task::Small(i) => s.small.push_front(i),
+                Task::Unlock(items) => s.locked = items,
                 Task::Open(i) => {
                     s.opening -= 1;
                     s.big.push_front(i);
@@ -814,19 +1022,38 @@ impl Inner {
         let f = &item.file;
         if self.options.move_files && !item.rename {
             // Última checagem: se a origem mudou depois de conferida, a versão nova só existe nela.
-            let same = f.src.symlink_metadata().is_ok_and(|m| f.link || unchanged(&m, f));
-            let removed =
-                if same { platform::remove_file(&f.src) } else { Err(ErrorKind::ResourceBusy.into()) };
-            if let Err(e) = removed {
-                let why = if same { crate::error::describe(&e) } else { "ela mudou durante a cópia".into() };
+            let removed = self.insist(f.root, || {
+                let m = f.src.symlink_metadata()?;
+                if item.shadow.is_some() || !(f.link || unchanged(&m, f)) {
+                    return Ok(false);
+                }
+                platform::remove_file(&f.src).map(|()| true)
+            });
+            let why = match removed {
+                Ok(true) => None,
+                Ok(false) if item.shadow.is_some() => Some("ela estava em uso".into()),
+                Ok(false) => Some("ela mudou durante a cópia".into()),
+                Err(e) => Some(crate::error::describe(&e)),
+            };
+            if let Some(why) = why {
                 self.lock().failed_roots.insert(f.root);
                 self.issue(&f.src, format!("Copiado, mas a origem não foi apagada: {why}"), Kind::Warning);
             }
         }
         self.files.set(f.id, FileState::Done);
         self.count_done(f.size, copied, checked);
+        if let Some(sum) = &item.sum {
+            self.lock().sums.push((dst.into(), sum.clone()));
+        }
         if let Some(key) = item.lead {
-            let ready = Copied { path: dst.into(), hash, size: f.size, attrs: f.attrs };
+            let ready = Copied {
+                path: dst.into(),
+                hash,
+                size: f.size,
+                attrs: f.attrs,
+                class: key.class,
+                sum: item.sum.clone(),
+            };
             let mut s = self.lock();
             if let Some(Known::Copying(waiting)) = s.known.insert(key, Known::Ready(ready)) {
                 waiting.into_iter().for_each(|i| self.enqueue(&mut s, i));
@@ -862,28 +1089,75 @@ impl Inner {
             let mut s = self.lock();
             return self.enqueue(&mut s, item);
         }
-        let reaction = f.reaction();
-        let notice = match reaction {
-            Reaction::Full => Some("O destino está cheio. Libere espaço para continuar."),
-            Reaction::Gone => Some("O disco ou a rede parou de responder. Reconecte para continuar."),
-            _ => None,
-        };
+        let (reaction, root) = (f.reaction(), item.file.root);
+        if f.may_be_lost() {
+            let present = self.places.present(root);
+            // Uma conexão instável derruba operações sem que o disco chegue a sumir: espera um pouco,
+            // mas não para sempre.
+            let flaky = reaction == Reaction::Gone && item.tries < FLAKY_TRIES;
+            if !present || flaky {
+                item.tries += u32::from(present);
+                let mut s = self.lock();
+                self.lose(&mut s, root);
+                return self.enqueue(&mut s, item);
+            }
+        }
         let mut s = self.lock();
-        if let Some(n) = notice {
+        if reaction == Reaction::Full {
             s.paused = true;
-            s.notice.get_or_insert_with(|| n.into());
+            s.notice.get_or_insert_with(|| "O destino está cheio. Libere espaço para continuar.".into());
             return self.enqueue(&mut s, item);
         }
         if reaction == Reaction::Retry && item.tries < 2 {
             item.tries += 1;
             return self.enqueue(&mut s, item);
         }
+        let can_unlock = self.options.locked_files && item.shadow.is_none() && !item.rename;
+        if can_unlock && f.in_use() && platform::local_root(&item.file.src).is_some() {
+            self.release_lead(&mut s, &mut item);
+            self.files.set(item.file.id, FileState::Waiting);
+            s.locked.push((item, f));
+            return;
+        }
+        drop(s);
+        self.give_up(item, f.message());
+    }
+    /// Registra que o arquivo falhou de vez.
+    fn give_up(&self, mut item: Item, msg: String) {
         self.files.set(item.file.id, FileState::Failed);
         self.n.failed.fetch_add(1, Relaxed);
         self.n.total.fetch_sub(item.file.size, Relaxed);
+        let mut s = self.lock();
         s.failed.push(item.file.clone());
-        s.issues.push(Issue { path: item.file.src.clone(), msg: f.message(), kind: Kind::Error });
+        s.issues.push(Issue { path: item.file.src.clone(), msg, kind: Kind::Error });
         self.release_lead(&mut s, &mut item);
+    }
+    /// Lê os arquivos em uso de um instantâneo do disco deles, um por disco.
+    fn unlock(&self, items: Vec<(Item, Failure)>) {
+        let mut made: HashMap<PathBuf, Result<Shadow, String>> = HashMap::new();
+        for (mut item, f) in items {
+            if self.is_cancelled() {
+                return;
+            }
+            let Some(root) = platform::local_root(&item.file.src) else {
+                self.give_up(item, f.message());
+                continue;
+            };
+            let shadow = made.entry(root).or_insert_with_key(|root| {
+                Shadow::create(root, &|| self.is_cancelled()).map_err(|e| crate::error::describe(&e))
+            });
+            match shadow {
+                Ok(s) => item.shadow = s.path(&item.file.src),
+                Err(why) => {
+                    self.give_up(item, format!("{}. Não deu para copiar assim mesmo: {why}", f.message()));
+                    continue;
+                }
+            }
+            item.tries = 0;
+            self.enqueue(&mut self.lock(), item);
+        }
+        self.shadows.lock().unwrap_or_else(|e| e.into_inner()).extend(made.into_values().flatten());
+        self.lock().unlocking = 0;
     }
 
     /// Primeiro passo de todo arquivo. `None` = foi pulado.
@@ -897,6 +1171,11 @@ impl Inner {
     }
     /// Decide sobre um destino que já existe. `None` = o arquivo foi pulado.
     fn settle(&self, mut item: Item) -> Option<Item> {
+        {
+            // Uma tentativa anterior pode ter deixado aqui um arquivo pela metade.
+            let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
+            orphans.retain(|p| *p != item.file.dst || platform::remove_file_if_exists(p).is_err());
+        }
         if !item.file.exists {
             return Some(item);
         }
@@ -952,7 +1231,8 @@ impl Inner {
         }
     }
     /// Resolve um repetido, criando o vínculo ou pulando. Devolve o item se for para copiar normalmente.
-    fn link_to(&self, item: Item, twin: &Copied) -> Option<Item> {
+    fn link_to(&self, mut item: Item, twin: &Copied) -> Option<Item> {
+        item.sum = twin.sum.clone();
         let f = &item.file;
         let report = |msg: &str| {
             self.issue(&f.src, format!("{msg} {}", twin.path.display()), Kind::Duplicate);
@@ -1031,16 +1311,17 @@ impl Inner {
         match result {
             Ok(dst) => self.done(item, &dst, 0, 0, 0),
             Err(f) => {
-                let _ = platform::remove_file_if_exists(&tmp);
+                self.discard(&tmp);
                 self.fail(item, f);
             }
         }
     }
 
     /// Abre a origem e atualiza tamanho e datas com o que está de fato no arquivo.
-    fn open_source(&self, f: &mut Entry) -> Outcome<File> {
-        let file = platform::open_read(&f.src).map_err(Failure::io("Não foi possível abrir"))?;
-        let m = file.metadata().map_err(Failure::io("Não foi possível ler"))?;
+    fn open_source(&self, item: &mut Item) -> Outcome<File> {
+        let file = platform::open_read(item.source()).map_err(Failure::read("Não foi possível abrir"))?;
+        let m = file.metadata().map_err(Failure::read("Não foi possível ler"))?;
+        let f = &mut item.file;
         if !m.is_file() {
             return Err(Failure::new("Não foi possível ler", Cause::Changed));
         }
@@ -1053,7 +1334,7 @@ impl Inner {
 
     /// Ordem: ler, procurar repetido, gravar, conferir, dar o nome definitivo, concluir.
     fn copy_small(&self, mut item: Item, buf: &mut Buffer) {
-        let src = match self.open_source(&mut item.file) {
+        let src = match self.open_source(&mut item) {
             Ok(f) => f,
             Err(e) => return self.fail(item, e),
         };
@@ -1066,12 +1347,13 @@ impl Inner {
         match read_full(&src, &mut buf[..len], 0) {
             Ok(n) if n == len => {}
             Ok(_) => return self.fail(item, Failure::new("Leitura incompleta", Cause::Changed)),
-            Err(e) => return self.fail(item, Failure::io("Erro de leitura")(e)),
+            Err(e) => return self.fail(item, Failure::read("Erro de leitura")(e)),
         }
         // Sai quase de graça: os dados já estão na memória.
         let hash = if self.options.verify || item.dedup { xxh3_128(&buf[..len]) } else { 0 };
+        item.sum = self.options.checksum.map(|a| Hasher::of(a, &buf[..len]));
         if item.dedup && item.lead.is_none() {
-            let key = Key { size, full: true, hash, class: item.file.attrs.link_class() };
+            let key = Key { size, full: true, hash, class: self.link_class(&item) };
             let mut slot = Some(item);
             let twin = match self.claim(&mut slot, key) {
                 Claim::Twin(t) => Some(t),
@@ -1093,28 +1375,29 @@ impl Inner {
             Ok(f) => f,
             Err(e) => return self.fail(item, Failure::io("Não foi possível criar no destino")(e)),
         };
-        let written = self.write_small(&item.file, &src, file, &out, buf, hash);
+        let written = self.write_small(&item, &src, file, &out, buf, hash);
         let result = written.and_then(|()| if direct { Ok(out.clone()) } else { commit(&out, &item) });
         match result {
             Ok(dst) => self.done(item, &dst, hash, 0, 0),
             Err(f) => {
-                let _ = platform::remove_file_if_exists(&out);
+                self.discard(&out);
                 self.fail(item, f);
             }
         }
     }
     fn write_small(
         &self,
-        f: &Entry,
+        item: &Item,
         src: &File,
         file: File,
         out: &Path,
         buf: &mut Buffer,
         hash: u128,
     ) -> Outcome {
+        let f = &item.file;
         let len = f.size as usize;
         write_full(&file, &buf[..len], 0).map_err(Failure::io("Erro de gravação"))?;
-        self.finish_output(f, src, file, out)?;
+        self.finish_output(item, src, file, out)?;
         if self.options.verify {
             let check = Failure::io("Conferência");
             // Sem cache, o tamanho pedido precisa ser múltiplo do setor.
@@ -1127,11 +1410,13 @@ impl Inner {
         }
         still_same(src, f)?;
         f.attrs.apply_mode(out);
+        self.copy_security(item.source(), out);
         Ok(())
     }
     /// Fluxos extras, datas e, se for conferir, gravação efetiva no disco.
-    fn finish_output(&self, f: &Entry, src: &File, file: File, out: &Path) -> Outcome {
-        if !platform::copy_streams(src, &f.src, out) {
+    fn finish_output(&self, item: &Item, src: &File, file: File, out: &Path) -> Outcome {
+        let f = &item.file;
+        if !platform::copy_streams(src, item.source(), out) {
             self.issue(&f.src, "Dados extras do NTFS não puderam ser copiados", Kind::Warning);
         }
         f.attrs.apply_times(&file).map_err(Failure::io("Não foi possível acertar a data"))?;
@@ -1146,7 +1431,7 @@ impl Inner {
     /// Abre um arquivo grande e escolhe a primeira fase: copiar ou, se parecer repetido, só ler.
     fn open_big(&self, item: Item, buf: &mut Buffer) {
         let Some(mut item) = self.accept(item) else { return };
-        let src = match self.open_source(&mut item.file) {
+        let src = match self.open_source(&mut item) {
             Ok(f) => f,
             Err(e) => return self.fail(item, e),
         };
@@ -1161,9 +1446,9 @@ impl Inner {
             let (a, b) = sample.split_at_mut(PROBE);
             let read = read_full(&src, a, 0).and_then(|_| read_full(&src, b, size - PROBE as u64));
             if let Err(e) = read {
-                return self.fail(item, Failure::io("Erro de leitura")(e));
+                return self.fail(item, Failure::read("Erro de leitura")(e));
             }
-            let key = Key { size, full: false, hash: xxh3_128(sample), class: item.file.attrs.link_class() };
+            let key = Key { size, full: false, hash: xxh3_128(sample), class: self.link_class(&item) };
             let mut slot = Some(item);
             let twin = matches!(self.claim(&mut slot, key), Claim::Twin(_));
             let Some(i) = slot else { return };
@@ -1176,6 +1461,7 @@ impl Inner {
     }
     fn stage(&self, item: Item, stage: Stage, src: File, out: Option<Output>, expected: Vec<u128>) -> Big {
         let chunks = item.file.size.div_ceil(self.shape.chunk as u64);
+        let hasher = self.options.checksum.filter(|_| stage == Stage::Copy).map(Hasher::new);
         Big {
             item,
             stage,
@@ -1184,6 +1470,7 @@ impl Inner {
             chunks,
             hashes: Mutex::new(vec![0; chunks as usize]),
             expected,
+            hasher: Mutex::new(hasher),
             copied: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             order: Mutex::new(Order { next: 0, failure: None }),
@@ -1202,7 +1489,7 @@ impl Inner {
         };
         if let Err(e) = platform::reserve(&file, item.file.size) {
             drop(file);
-            let _ = platform::remove_file(&tmp);
+            self.discard(&tmp);
             return self.fail(item, Failure::io("Não foi possível reservar espaço")(e));
         }
         self.activate(self.stage(item, Stage::Copy, src, Some(Output { tmp, file }), Vec::new()));
@@ -1242,7 +1529,8 @@ impl Inner {
             let own = platform::reopen(&b.src);
             read_full(own.as_ref().unwrap_or(&b.src), &mut buf[..len], offset)
         };
-        if n.map_err(Failure::io(what))? < len {
+        let failed = |e| if verifying { Failure::io(what)(e) } else { Failure::read(what)(e) };
+        if n.map_err(failed)? < len {
             return Err(Failure::new(what, short));
         }
         let data = &buf[..len];
@@ -1263,6 +1551,9 @@ impl Inner {
             }
             drop(o); // só a thread da vez chega aqui, então não precisa segurar a trava
             let out = &b.out.as_ref().expect("a cópia sempre tem saída").file;
+            if let Some(h) = b.hasher.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                h.update(data);
+            }
             write_full(out, data, offset).map_err(Failure::io("Erro de gravação"))?;
         }
         let (all, own) = match b.stage {
@@ -1320,7 +1611,7 @@ impl Inner {
         };
         if let Err(f) = result {
             if let Some(o) = &b.out {
-                let _ = platform::remove_file_if_exists(&o.tmp);
+                self.discard(&o.tmp);
             }
             self.n.copied.fetch_sub(b.copied.load(Relaxed), Relaxed);
             self.n.checked.fetch_sub(b.checked.load(Relaxed), Relaxed);
@@ -1332,22 +1623,26 @@ impl Inner {
         let hashes = b.hashes.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // O hash do arquivo é o hash dos hashes dos blocos, o que dispensa calcular em ordem.
         let full = xxh3_128(&hashes.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>());
+        let mut item = b.item.clone();
+        if let Some(h) = b.hasher.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            item.sum = Some(h.finish());
+        }
         let reuse = || b.src.try_clone().map_err(Failure::io("Não foi possível abrir"));
         match (b.stage, &b.out) {
             (Stage::Hash, _) => {
                 still_same(&b.src, f)?;
                 let src = reuse()?;
-                self.after_hash(b.item.clone(), src, full);
+                self.after_hash(item, src, full);
                 return Ok(());
             }
             (Stage::Copy, Some(o)) => {
                 let file = o.file.try_clone().map_err(Failure::io("Erro de gravação"))?;
-                self.finish_output(f, &b.src, file, &o.tmp)?;
+                self.finish_output(&item, &b.src, file, &o.tmp)?;
                 if self.options.verify {
                     let src = reuse()?;
                     let file = o.file.try_clone().map_err(Failure::io("Erro de gravação"))?;
                     let out = Output { tmp: o.tmp.clone(), file };
-                    let next = self.stage(b.item.clone(), Stage::Verify, src, Some(out), hashes);
+                    let next = self.stage(item, Stage::Verify, src, Some(out), hashes);
                     next.copied.store(b.copied.load(Relaxed), Relaxed);
                     self.files.set(f.id, FileState::Verifying);
                     self.activate(next);
@@ -1359,13 +1654,14 @@ impl Inner {
         let o = b.out.as_ref().expect("só a fase Hash não tem saída");
         still_same(&b.src, f)?;
         f.attrs.apply_mode(&o.tmp);
-        let dst = commit(&o.tmp, &b.item)?;
-        self.done(b.item.clone(), &dst, full, b.copied.load(Relaxed), b.checked.load(Relaxed));
+        self.copy_security(item.source(), &o.tmp);
+        let dst = commit(&o.tmp, &item)?;
+        self.done(item, &dst, full, b.copied.load(Relaxed), b.checked.load(Relaxed));
         Ok(())
     }
     /// A amostra bateu, mas quem decide é o conteúdo inteiro.
     fn after_hash(&self, item: Item, src: File, hash: u128) {
-        let key = Key { size: item.file.size, full: true, hash, class: item.file.attrs.link_class() };
+        let key = Key { size: item.file.size, full: true, hash, class: self.link_class(&item) };
         let mut slot = Some(item);
         // Os arquivos grandes prontos ficam registrados pela amostra; os que só têm a amostra igual,
         // pelo conteúdo inteiro.
@@ -1374,7 +1670,7 @@ impl Inner {
             _ => None,
         });
         let twin = match by_sample {
-            Some(c) if c.attrs.link_class() == key.class => Some(c),
+            Some(c) if c.class == key.class => Some(c),
             _ => match self.claim(&mut slot, key) {
                 Claim::Twin(t) => Some(t),
                 _ => None,
@@ -1410,7 +1706,9 @@ impl Inner {
         Snapshot {
             finished: self.finished.load(Relaxed),
             cancelled: self.is_cancelled(),
-            paused: s.paused,
+            paused: s.paused || s.lost.is_some(),
+            reconnecting: s.lost.is_some(),
+            unlocking: s.unlocking,
             notice: s.notice.clone(),
             bytes_total: total,
             bytes_done: get(&n.copied).min(total),
@@ -1477,7 +1775,7 @@ fn still_same(src: &File, f: &Entry) -> Outcome {
     match src.metadata() {
         Ok(m) if unchanged(&m, f) => Ok(()),
         Ok(_) => Err(Failure::new("Origem em uso", Cause::Changed)),
-        Err(e) => Err(Failure::io("Não foi possível ler")(e)),
+        Err(e) => Err(Failure::read("Não foi possível ler")(e)),
     }
 }
 fn is_real_dir(path: &Path) -> bool {

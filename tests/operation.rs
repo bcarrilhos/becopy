@@ -199,3 +199,41 @@ fn queued_copies_wait_their_turn() {
     wait_for(&fourth, Stage::Done);
     assert!(t.path("out/e.txt").exists() && !t.path("out/b.txt").exists());
 }
+
+#[test]
+fn several_destinations_share_the_list() {
+    let t = Temp::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        t.write(&format!("src/{name}"), name);
+    }
+    fs::File::create(t.path("src/big.bin")).unwrap().set_len(1 << 30).unwrap();
+    let options = Options {
+        sources: vec![t.path("src")],
+        dest: t.path("one"),
+        also: vec![t.path("two")],
+        move_files: true,
+        ..Default::default()
+    };
+    let o = Operation::start(Request::Copy { options, ask_packages: false, review: true });
+    wait_for(&o, Stage::Review);
+    let at = |name: &str| {
+        let files = o.files().unwrap();
+        let i = (0..files.len()).find(|i| files.path(*i).ends_with(name)).unwrap();
+        (files, i)
+    };
+    // Tirado na revisão: não vai para nenhum destino e continua na origem.
+    o.set_removed(&[at("a.txt").1], true);
+    o.answer_review();
+    wait_for(&o, Stage::Copying);
+    // Pulado durante a cópia: a origem também não pode ser movida depois.
+    let (files, big) = at("big.bin");
+    o.skip_files(&files, &[big]);
+    let s = wait_for(&o, Stage::Done);
+    assert_eq!(s.copy.files_failed, 0, "{:?}", o.issues(0));
+    for name in ["one", "two"] {
+        assert!(!t.path(name).join("src/a.txt").exists() && !t.path(name).join("src/big.bin").exists());
+        assert_eq!(fs::read(t.path(name).join("src/c.txt")).unwrap(), b"c.txt");
+    }
+    assert!(t.path("src/a.txt").exists() && t.path("src/big.bin").exists());
+    assert!(!t.path("src/b.txt").exists() && !t.path("src/c.txt").exists());
+}
