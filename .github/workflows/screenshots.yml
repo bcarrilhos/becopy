@@ -1,0 +1,13 @@
+name: screenshots
+on: { push: { branches: [network-screenshots] } }
+permissions: { contents: read }
+jobs:
+  shots:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup default stable
+      - run: cargo build --release --locked
+      - run: pip install -q pyautogui pillow
+      - run: python tools/screenshots.py
+        env: { PYTHONIOENCODING: utf-8 }
