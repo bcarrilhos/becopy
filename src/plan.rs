@@ -34,6 +34,8 @@ pub struct Issue {
 /// Um arquivo a copiar ou mover.
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
+    /// Posição na lista de arquivos da operação (ver `FileList`).
+    pub id: usize,
     pub src: PathBuf,
     pub dst: PathBuf,
     pub size: u64,
@@ -63,6 +65,7 @@ pub(crate) struct Root {
     pub same_volume: bool,
     /// Pode ir inteiro com um só rename: mesmo volume, destino livre e nada deixado de fora.
     pub whole: bool,
+    /// Algo deste item não foi lido ou foi tirado da lista. Os pacotes dele ficam na origem.
     pub failed: bool,
 }
 #[derive(Clone, Debug)]
@@ -196,6 +199,30 @@ impl Plan {
         const BYTES: u64 = 1 << 30;
         let copied = || self.files.iter().filter(|f| !self.renames(f.root));
         copied().count() >= FILES || copied().map(|f| f.size).sum::<u64>() >= BYTES
+    }
+
+    /// Tira do plano os arquivos que a pessoa não quer, pela posição. As pastas que ficariam vazias
+    /// por causa disso também saem; as que já estavam vazias na origem continuam.
+    pub(crate) fn remove(&mut self, unwanted: impl Fn(usize) -> bool) {
+        let (out, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.files).into_iter().enumerate().partition(|(i, _)| unwanted(*i));
+        let mut parents = [HashSet::new(), HashSet::new()];
+        for (set, files) in parents.iter_mut().zip([&out, &kept]) {
+            for (_, f) in files {
+                let inside = f.src.ancestors().skip(1).take_while(|d| d.starts_with(&self.roots[f.root].src));
+                // Se uma pasta já está no conjunto, as de cima também estão.
+                let _ = inside.map(|d| set.insert((f.root, d))).take_while(|new| *new).count();
+            }
+        }
+        let [mut emptied, used] = parents;
+        emptied.retain(|d| !used.contains(d));
+        // Sai também o que há dentro delas: sem a pasta de cima, uma subpasta vazia não pode ser criada.
+        self.dirs.retain(|d| !d.src.ancestors().any(|a| emptied.contains(&(d.root, a))));
+        for (_, f) in &out {
+            self.roots[f.root].whole = false;
+            self.roots[f.root].failed = true;
+        }
+        self.files = kept.into_iter().map(|(_, f)| f).collect();
     }
 
     fn error(&mut self, path: &Path, msg: impl Into<String>) {
@@ -354,7 +381,7 @@ fn root_name(src: &Path) -> OsString {
 }
 fn entry(src: PathBuf, dst: PathBuf, m: &Metadata, exists: bool, root: usize) -> Entry {
     let link = m.is_symlink();
-    Entry { src, dst, size: if link { 0 } else { m.len() }, attrs: Attrs::of(m), link, exists, root }
+    Entry { id: 0, src, dst, size: if link { 0 } else { m.len() }, attrs: Attrs::of(m), link, exists, root }
 }
 
 /// Pasta a ler.

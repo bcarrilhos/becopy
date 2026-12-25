@@ -15,6 +15,8 @@ Copiador de arquivos multithread em Rust, para Windows, Linux e Redox OS. Ajusta
 - **Limpa pacotes** de uma pasta, mostrando a lista e o tamanho antes.
 - **Vincula arquivos repetidos** por hardlink, comparando o conteúdo.
 - **Confere a cópia** relendo o destino do disco.
+- **Mostra cada arquivo** e o estado dele, e deixa pular qualquer um durante a cópia.
+- **Guarda o histórico** e as pastas de destino favoritas.
 
 ![Resumo de uma cópia e de uma segunda passada](docs/images/summary.png)
 
@@ -45,6 +47,26 @@ Arraste arquivos e pastas para a janela, escolha o destino e clique em Copiar ou
 Se houver pacotes ou arquivos que já existem no destino, ele pergunta antes de copiar:
 
 ![Pergunta sobre os pacotes encontrados](docs/images/window-packages.png)
+
+### Lista de arquivos
+
+"Mostrar arquivos", na janela de andamento, abre a lista com o estado de cada um. Selecione e clique em Pular (ou tecle Delete) para deixar um arquivo de fora, mesmo que ele já tenha começado: o pedaço copiado é apagado e, ao mover, o original continua na origem.
+
+![Arquivos durante a cópia](docs/images/window-files.png)
+
+Para escolher antes, marque "Ver e editar a lista de arquivos antes de começar" em Nova cópia. Tire o que não quer com Delete e depois confirme.
+
+![Revisão da lista](docs/images/window-review.png)
+
+### Histórico e favoritos
+
+O Histórico guarda as últimas 500 operações feitas pela janela: data, itens escolhidos, destino e resultado. "Fazer de novo" leva os mesmos itens para Nova cópia. Ele fica só no seu computador, em `%LOCALAPPDATA%\becopy\history.tsv`, e pode ser desligado nas Opções.
+
+![Histórico](docs/images/window-history.png)
+
+A estrela ao lado do destino guarda e mostra as pastas favoritas. Elas também aparecem em "Colar arquivos copiados em", no menu da bandeja, se você ligar esse item.
+
+### Relatório e opções
 
 O que falhar aparece em um relatório, que pode ser salvo em CSV, e dá para tentar de novo só essa parte. As Opções guardam as preferências e testam a velocidade dos discos:
 
@@ -148,12 +170,14 @@ cargo test --release
 |---|---|
 | `src/plan.rs` | Lê as origens e monta o plano, sem tocar no destino |
 | `src/job.rs` | Executa o plano com várias threads |
+| `src/files.rs` | Lista dos arquivos da operação, com o estado de cada um |
 | `src/tuner.rs` | Decide quantas threads usar |
 | `src/probe.rs` | Mede a velocidade de leitura de um disco |
 | `src/disks.rs` | Guarda as medidas e testa discos novos em segundo plano |
 | `src/operation.rs` | Junta leitura, perguntas e cópia, para a janela |
 | `src/queue.rs` | Fila de operações |
 | `src/settings.rs` | Preferências da janela |
+| `src/history.rs` | Histórico das operações |
 | `src/eta.rs` | Calcula o tempo que falta |
 | `src/packages.rs` | Reconhece, mede e exclui pastas de pacotes |
 | `src/platform/` | O que muda entre Windows, Linux e Redox OS |

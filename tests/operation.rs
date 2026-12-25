@@ -35,7 +35,7 @@ impl Temp {
             skip_packages: true,
             ..Default::default()
         };
-        Operation::start(Request::Copy { options, ask_packages: true })
+        Operation::start(Request::Copy { options, ask_packages: true, review: false })
     }
 }
 impl Drop for Temp {
@@ -168,13 +168,14 @@ fn queued_copies_wait_their_turn() {
             move_files,
             ..Default::default()
         };
-        Operation::start_in(&queue, Request::Copy { options, ask_packages: false }, true)
+        Operation::start_in(&queue, Request::Copy { options, ask_packages: false, review: false }, true)
     };
     // Uma cópia grande e pausada segura a vez.
     let big = t.path("big.bin");
     fs::File::create(&big).unwrap().set_len(1 << 30).unwrap();
     let options = Options { sources: vec![big], dest: t.path("held"), ..Default::default() };
-    let first = Operation::start_in(&queue, Request::Copy { options, ask_packages: false }, true);
+    let first =
+        Operation::start_in(&queue, Request::Copy { options, ask_packages: false, review: false }, true);
     wait_for(&first, Stage::Copying);
     first.pause(true);
 

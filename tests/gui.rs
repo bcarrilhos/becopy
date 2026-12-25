@@ -41,6 +41,10 @@ fn opens_copies_asks_and_quits() {
     // A segunda instância só repassa o pedido.
     assert!(gui(&["--copy"], &[&out, &src.join("a.txt")]).status().unwrap().success());
     wait_for("copiar", || out.join("a.txt").exists());
+    wait_for("guardar no histórico", || {
+        let text = std::fs::read_to_string(root.join("becopy/history.tsv")).unwrap_or_default();
+        text.contains("\tcopy\tdone\t1\t")
+    });
     // Com pacotes, a janela pergunta antes de tocar no destino.
     assert!(gui(&["--copy"], &[&out, &src]).status().unwrap().success());
     wait_for("perguntar sobre os pacotes", || visible("becopy-copy"));

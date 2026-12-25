@@ -7,6 +7,7 @@ use crate::theme;
 use crate::tray::{self, TRAY_MESSAGE};
 use crate::win::{self, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use becopy::explorer;
+use becopy::history::{History, Record};
 use becopy::operation::Request;
 use becopy::queue::Queue;
 use becopy::settings::{Packages, Settings, Startup};
@@ -59,6 +60,9 @@ pub struct App {
     last_summary: RefCell<String>,
     settings: RefCell<Settings>,
     queue: Arc<Queue>,
+    history: RefCell<History>,
+    /// `None` se o arquivo existe e não pôde ser lido: gravar por cima apagaria o que há nele.
+    history_path: Option<PathBuf>,
     taskbar: Taskbar,
     /// Mensagem que o Explorer manda ao reiniciar.
     taskbar_created: u32,
@@ -90,6 +94,23 @@ impl App {
             let _ = s.save(&p);
         }
         *self.settings.borrow_mut() = s;
+    }
+    pub fn history(&self) -> std::cell::Ref<'_, History> {
+        self.history.borrow()
+    }
+    /// Muda o histórico e grava. Se não der para gravar, vale até o programa sair.
+    pub fn change_history(&self, f: impl FnOnce(&mut History)) {
+        f(&mut self.history.borrow_mut());
+        if let Some(p) = &self.history_path {
+            let _ = self.history.borrow().save(p);
+        }
+        self.main.history_changed();
+    }
+    /// Guarda uma operação que terminou, se a pessoa quer histórico.
+    pub fn remember(&self, r: Record) {
+        if self.settings.borrow().history {
+            self.change_history(|h| h.add(r));
+        }
     }
     /// Janelas das operações, inclusive as escondidas.
     pub fn windows(&self) -> Vec<Rc<CopyWindow>> {
@@ -124,16 +145,21 @@ impl App {
         start_timer();
         self.main.refresh();
     }
-    pub fn copy(&self, sources: Vec<PathBuf>, dest: PathBuf, move_files: bool) {
+    /// Com `review`, mostra antes a lista de arquivos, para a pessoa editar.
+    pub fn copy(&self, sources: Vec<PathBuf>, dest: PathBuf, move_files: bool, review: bool) {
         let settings = self.settings();
         let options = settings.options(sources, dest, move_files);
-        self.begin(Request::Copy { options, ask_packages: settings.packages == Packages::Ask }, false);
+        let ask_packages = settings.packages == Packages::Ask;
+        self.begin(Request::Copy { options, ask_packages, review }, false);
     }
     /// Cópia que veio do Explorer ou da área de transferência.
     pub fn paste(&self, sources: Vec<PathBuf>, dest: PathBuf, move_files: bool) {
         let settings = self.settings();
         let options = settings.explorer_options(sources, dest, move_files);
-        self.begin(Request::Copy { options, ask_packages: settings.packages == Packages::Ask }, move_files);
+        self.begin(
+            Request::Copy { options, ask_packages: settings.packages == Packages::Ask, review: false },
+            move_files,
+        );
     }
     /// Muda as opções do Explorer e registra ou retira a extensão.
     pub fn set_explorer(&self, f: impl FnOnce(&mut Settings)) {
@@ -205,7 +231,7 @@ impl App {
                 self.main.open(page, SW_SHOWNORMAL);
                 self.main.add_sources(files);
             }
-            Launch::Copy { sources, dest, move_files } => self.copy(sources, dest, move_files),
+            Launch::Copy { sources, dest, move_files } => self.copy(sources, dest, move_files, false),
             Launch::Paste { sources, dest, move_files } => self.paste(sources, dest, move_files),
             Launch::Pick { sources, move_files } => self.main.pick_dest(sources, move_files),
             Launch::Clean(roots) => self.clean(roots),
@@ -574,6 +600,9 @@ pub fn main() -> ExitCode {
     register(HUB_CLASS, Some(hub_proc));
     register(MAIN_CLASS, Some(main_proc));
     register(COPY_CLASS, Some(copy_proc));
+    let history_path = History::default_path();
+    let history = history_path.as_deref().map(History::load);
+    let history_path = history_path.filter(|_| matches!(history, Some(Ok(_))));
     // Vive até o programa sair: as mensagens do Windows podem chegar a qualquer momento.
     let app = Box::leak(Box::new(App {
         hub: Cell::new(null_mut()),
@@ -583,6 +612,8 @@ pub fn main() -> ExitCode {
         last_summary: RefCell::default(),
         settings: RefCell::new(Settings::default_path().map(|p| Settings::load(&p)).unwrap_or_default()),
         queue: Arc::default(),
+        history: RefCell::new(history.and_then(Result::ok).unwrap_or_default()),
+        history_path,
         taskbar: Taskbar::new(),
         // SAFETY: texto terminado em zero.
         taskbar_created: unsafe { RegisterWindowMessageW(win::wide("TaskbarCreated").as_ptr()) },

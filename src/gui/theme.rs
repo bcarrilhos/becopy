@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{COLORREF, LPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
+pub use windows_sys::Win32::Graphics::Gdi::{DRAW_TEXT_FORMAT, HDC};
 use windows_sys::Win32::Graphics::GdiPlus::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
@@ -131,6 +132,8 @@ pub fn start() -> bool {
 pub const LEFT: DRAW_TEXT_FORMAT = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 pub const RIGHT: DRAW_TEXT_FORMAT = DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 pub const CENTER: DRAW_TEXT_FORMAT = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+/// Encurta o meio de um caminho, para o nome do arquivo continuar visível.
+pub const PATH: DRAW_TEXT_FORMAT = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS;
 pub const WRAP: DRAW_TEXT_FORMAT = DT_LEFT | DT_WORDBREAK;
 
 pub fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -310,6 +313,10 @@ pub fn text_width(t: &str, f: Font) -> i32 {
     }
 }
 
+/// Desenha direto em um DC do Windows.
+pub fn on_dc(dc: HDC, draw: impl FnOnce(&Canvas)) {
+    draw(&Canvas::new(dc));
+}
 /// Desenha em memória e copia de uma vez, para não piscar.
 pub fn buffered(out: HDC, r: RECT, back: COLORREF, draw: impl FnOnce(&Canvas)) {
     // SAFETY: tudo o que é criado aqui é desfeito aqui, na ordem inversa.

@@ -4,15 +4,18 @@ use crate::app::{self, app};
 use crate::controls::{Buttons, Look};
 use crate::dialogs;
 use crate::frame::{self, BAR, Frame};
+use crate::list::{Column, Content, Event, List};
 use crate::theme::*;
+use crate::tray::{FAVORITES_MAX, Menu};
 use crate::win::{self, Child, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use becopy::disks::{self, Catalog, Connected};
 use becopy::explorer;
+use becopy::history::{Action, Outcome, Record};
 use becopy::operation::Request;
 use becopy::settings::{Packages, Settings, Startup};
 use becopy::text::{bytes, disk, plural};
 use becopy::{Dedup, Profile, Speed};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::AtomicBool;
@@ -27,8 +30,10 @@ pub const PAGE_COPY: u16 = 100;
 pub const PAGE_CLEAN: u16 = 101;
 pub const PAGE_OPTIONS: u16 = 102;
 pub const PAGE_TRAY: u16 = 103;
-const PAGES: [(u16, &str); 4] = [
+const PAGE_HISTORY: u16 = 240;
+const PAGES: [(u16, &str); 5] = [
     (PAGE_COPY, "Nova cópia"),
+    (PAGE_HISTORY, "Histórico"),
     (PAGE_CLEAN, "Limpar pacotes"),
     (PAGE_OPTIONS, "Opções"),
     (PAGE_TRAY, "Menu da bandeja"),
@@ -59,6 +64,26 @@ pub const EXPLORER: u16 = 138;
 const EXPLORER_DEDUP: u16 = 139;
 pub const QUEUE: u16 = 140;
 const EXPLORER_MENU: u16 = 141;
+const SOURCES: u16 = 241;
+const REMOVE: u16 = 242;
+const FAVORITES: u16 = 243;
+const REVIEW: u16 = 244;
+const HISTORY: u16 = 245;
+const REPEAT: u16 = 246;
+const OPEN_DEST: u16 = 247;
+const FORGET: u16 = 248;
+const FORGET_ALL: u16 = 249;
+const KEEP_HISTORY: u16 = 250;
+const SOURCE_COLUMNS: &[Column] = &[Column { width: 0, format: PATH }];
+/// Quando, o que e com que resultado.
+const HISTORY_COLUMNS: &[Column] = &[
+    Column { width: 144, format: LEFT },
+    Column { width: 0, format: LEFT },
+    Column { width: 200, format: LEFT },
+];
+/// Itens do menu dos favoritos.
+const FAVORITE_TOGGLE: u16 = 1;
+const FAVORITE_FIRST: u16 = 10;
 /// Itens que podem aparecer no menu da bandeja. A posição é o bit em `Settings::tray_menu`.
 const TRAY_FIRST: u16 = 160;
 pub const TRAY_ITEMS: [&str; 9] = [
@@ -114,11 +139,14 @@ pub struct MainWindow {
     exclude: Cell<HWND>,
     page: Cell<u16>,
     sources: RefCell<Vec<PathBuf>>,
+    source_list: OnceCell<List>,
+    history_list: OnceCell<List>,
     disks: RefCell<Vec<DiskRow>>,
     listing: Cell<bool>,
     auto_test: Cell<bool>,
     drop_area: Cell<RECT>,
     dest_area: Cell<RECT>,
+    history_area: Cell<RECT>,
     exclude_area: Cell<Option<RECT>>,
     scroll: Cell<i32>,
     content: Cell<i32>,
@@ -133,11 +161,14 @@ impl MainWindow {
             exclude: Cell::new(null_mut()),
             page: Cell::new(PAGE_COPY),
             sources: RefCell::default(),
+            source_list: OnceCell::new(),
+            history_list: OnceCell::new(),
             disks: RefCell::default(),
             listing: Cell::new(false),
             auto_test: Cell::new(true),
             drop_area: Cell::default(),
             dest_area: Cell::default(),
+            history_area: Cell::default(),
             exclude_area: Cell::default(),
             scroll: Cell::new(0),
             content: Cell::new(0),
@@ -179,7 +210,10 @@ impl MainWindow {
         add(FILES, "Arquivos…", Look::Normal, BACK);
         add(FOLDERS, "Pastas…", Look::Normal, BACK);
         add(PASTE, "Colar", Look::Normal, BACK);
+        add(REMOVE, "Tirar", Look::Normal, BACK);
         add(CLEAR, "Limpar", Look::Normal, BACK);
+        let _ = self.source_list.set(List::new(hwnd, SOURCES, "Itens a copiar", SOURCE_COLUMNS));
+        let _ = self.history_list.set(List::new(hwnd, HISTORY, "Histórico", HISTORY_COLUMNS));
         let edit = |id| {
             let e = win::child(hwnd, &Child { class: "EDIT", text: "", style: ES_AUTOHSCROLL as u32, id });
             win::set_font(e, new_font(14, 400));
@@ -188,10 +222,16 @@ impl MainWindow {
         self.dest.set(edit(DEST));
         // SAFETY: controle recém-criado.
         unsafe { SHAutoComplete(self.dest.get(), SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON) };
+        add(FAVORITES, "Pastas favoritas", Look::Star, BACK);
         add(DEST_PICK, "Escolher…", Look::Normal, BACK);
         add(COPY, "Copiar", Look::Primary, BACK);
         add(MOVE, "Mover", Look::Normal, BACK);
+        add(REVIEW, "Ver e editar a lista de arquivos antes de começar", Look::Check, BACK);
         add(REPORT, "Ver relatório…", Look::Normal, BACK);
+        add(REPEAT, "Fazer de novo…", Look::Normal, BACK);
+        add(OPEN_DEST, "Abrir destino", Look::Normal, BACK);
+        add(FORGET, "Tirar do histórico", Look::Normal, BACK);
+        add(FORGET_ALL, "Limpar histórico", Look::Normal, BACK);
         let group = |ids: [u16; 3], texts: [&str; 3]| {
             ids.iter().zip(texts).for_each(|(id, t)| drop(add(*id, t, Look::Segment, BACK)));
         };
@@ -215,6 +255,7 @@ impl MainWindow {
         for id in (DISK_FIRST..).take(DISKS_MAX) {
             add(id, "Testar", Look::Normal, BACK);
         }
+        switch(KEEP_HISTORY, "Guardar o histórico das cópias");
         switch(AUTO_START, "Iniciar com o Windows");
         group(STARTUP, ["Na bandeja", "Minimizado", "A janela"]);
         switch(EXPLORER_MENU, "Itens no botão direito do Explorer");
@@ -227,7 +268,7 @@ impl MainWindow {
         unsafe { DragAcceptFiles(hwnd, 1) };
         self.hwnd.set(hwnd);
         frame::dark(hwnd);
-        self.refresh();
+        self.history_changed();
     }
 
     /// Abre a janela, se pedido em uma página específica.
@@ -260,7 +301,100 @@ impl MainWindow {
             }
         }
         drop(all);
-        self.sync();
+        self.sources_changed();
+    }
+    fn sources_changed(&self) {
+        if let Some(l) = self.source_list.get() {
+            l.set_count(self.sources.borrow().len());
+            l.select_none();
+        }
+        self.refresh();
+    }
+    fn remove_sources(&self) {
+        let Some(l) = self.source_list.get() else { return };
+        let out: Vec<usize> = l.selected().collect();
+        let mut i = 0;
+        self.sources.borrow_mut().retain(|_| {
+            i += 1;
+            out.binary_search(&(i - 1)).is_err()
+        });
+        self.sources_changed();
+    }
+    /// O histórico ganhou ou perdeu linhas.
+    pub fn history_changed(&self) {
+        if let Some(l) = self.history_list.get() {
+            l.set_count(app().history().records.len());
+            l.select_none();
+            self.refresh();
+        }
+    }
+    /// A única operação selecionada no histórico, se for só uma.
+    fn chosen_record(&self) -> Option<Record> {
+        let l = self.history_list.get().filter(|l| l.selected_count() == 1)?;
+        app().history().records.get(l.selected().next()?).cloned()
+    }
+    /// Leva uma operação do histórico para "Nova cópia". Quem decide copiar é a pessoa.
+    fn repeat(&self) {
+        let Some(r) = self.chosen_record().filter(Record::repeatable) else { return };
+        win::set_text(self.dest.get(), &r.dest);
+        *self.sources.borrow_mut() = r.sources;
+        self.set_page(PAGE_COPY);
+        self.sources_changed();
+    }
+    fn open_dest(&self) {
+        let Some(r) = self.chosen_record() else { return };
+        if !dialogs::open_folder(self.hwnd.get(), &r.dest) {
+            let msg = format!("Não foi possível abrir a pasta:\n{}", r.dest.display());
+            win::message_box(self.hwnd.get(), &msg, MB_ICONINFORMATION);
+        }
+    }
+    fn forget_selected(&self) {
+        let Some(l) = self.history_list.get() else { return };
+        let out: Vec<usize> = l.selected().collect();
+        if !out.is_empty() {
+            let mut i = 0;
+            app().change_history(|h| {
+                h.records.retain(|_| {
+                    i += 1;
+                    out.binary_search(&(i - 1)).is_err()
+                });
+            });
+        }
+    }
+    fn forget_all(&self) {
+        let ask = "Apagar todo o histórico? Os arquivos copiados não são afetados.";
+        if win::message_box(self.hwnd.get(), ask, MB_YESNO | MB_ICONQUESTION) == IDYES {
+            app().change_history(|h| h.records.clear());
+        }
+    }
+    /// Menu com as pastas favoritas e a opção de guardar ou tirar a que está em "Destino".
+    fn favorites_menu(&self) {
+        let (settings, dest) = (app().settings(), self.destination());
+        let dest = dest.map(|d| d.display().to_string());
+        let menu = Menu::new();
+        if settings.favorites.is_empty() {
+            menu.item(0, "Nenhuma pasta favorita ainda", false, false);
+        }
+        menu.favorites(FAVORITE_FIRST, |f| dest.as_ref().is_some_and(|d| d.eq_ignore_ascii_case(f)));
+        menu.line();
+        match &dest {
+            Some(d) if settings.is_favorite(d) => {
+                menu.item(FAVORITE_TOGGLE, "Tirar o destino atual dos favoritos", false, true);
+            }
+            _ => {
+                let room = dest.is_some() && settings.favorites.len() < FAVORITES_MAX;
+                menu.item(FAVORITE_TOGGLE, "Guardar o destino atual nos favoritos", false, room);
+            }
+        }
+        match (menu.choose(self.hwnd.get(), win::below(self.buttons.get(FAVORITES).hwnd)), dest) {
+            (FAVORITE_TOGGLE, Some(d)) => app().change(|c| c.toggle_favorite(&d)),
+            (id @ FAVORITE_FIRST.., _) => {
+                if let Some(f) = settings.favorites.get(usize::from(id - FAVORITE_FIRST)) {
+                    win::set_text(self.dest.get(), f);
+                }
+            }
+            _ => {}
+        }
     }
     /// "Copiar com BeCopy…" no Explorer: só falta escolher o destino.
     pub fn pick_dest(&self, files: Vec<PathBuf>, move_files: bool) {
@@ -292,6 +426,10 @@ impl MainWindow {
         b.set_on(BUILDS, c.builds);
         b.set_on(INSTALLERS, c.skip_installers);
         b.set_on(VERIFY, c.verify);
+        b.set_on(REVIEW, c.review);
+        b.set_on(KEEP_HISTORY, c.history);
+        let dest = self.destination().map(|d| d.display().to_string());
+        b.set_on(FAVORITES, dest.is_some_and(|d| c.is_favorite(&d)));
         b.set_on(AUTO_TEST, self.auto_test.get());
         b.set_on(AUTO_START, starts);
         b.set_on(EXPLORER, c.explorer);
@@ -324,7 +462,19 @@ impl MainWindow {
         b.get(COPY).enable(ready);
         b.get(MOVE).enable(ready);
         b.get(CLEAR).enable(any);
+        self.sync_lists();
         win::invalidate(self.hwnd.get());
+    }
+    /// Botões que dependem da seleção nas listas.
+    fn sync_lists(&self) {
+        let b = &self.buttons;
+        let some = |l: &OnceCell<List>| l.get().is_some_and(|l| l.selected_count() > 0);
+        b.get(REMOVE).enable(some(&self.source_list));
+        b.get(FORGET).enable(some(&self.history_list));
+        let chosen = self.chosen_record();
+        b.get(REPEAT).enable(chosen.as_ref().is_some_and(Record::repeatable));
+        b.get(OPEN_DEST).enable(chosen.is_some_and(|r| r.action != Action::Clean));
+        b.get(FORGET_ALL).enable(!app().history().records.is_empty());
     }
     /// Caminhos colados costumam vir entre aspas.
     fn destination(&self) -> Option<PathBuf> {
@@ -392,6 +542,11 @@ impl MainWindow {
             }
         }));
         rows.extend([
+            row(
+                "Guardar o histórico das cópias",
+                "Só neste computador: data, itens escolhidos, destino e resultado",
+                &[KEEP_HISTORY],
+            ),
             row("Iniciar com o Windows", "Fica pronto na bandeja desde o login", &[AUTO_START]),
             row(
                 "Ao iniciar com o Windows, abrir",
@@ -434,14 +589,23 @@ impl MainWindow {
         let drop_area = rect(left, bar + s(66), right, bar + s(216));
         self.drop_area.set(drop_area);
         let (mut x, mut y) = (left, drop_area.bottom + s(10));
-        for id in [FILES, FOLDERS, PASTE, CLEAR] {
+        if let Some(l) = self.source_list.get() {
+            if on && l.count() > 0 {
+                let k = s(6);
+                l.place(rect(left + k, drop_area.top + k, right - k, drop_area.bottom - k));
+            } else {
+                l.hide();
+            }
+        }
+        for id in [FILES, FOLDERS, PASTE, REMOVE, CLEAR] {
             let bw = b.get(id).width();
             b.place(id, x, y, bw, button, on);
             x += bw + s(6);
         }
         y += s(74);
         let pick = b.get(DEST_PICK).width();
-        let dest = rect(left, y, right - pick - s(8), y + button);
+        let dest = rect(left, y, right - pick - button - s(12), y + button);
+        b.place(FAVORITES, dest.right + s(4), y, button, button, on);
         self.dest_area.set(dest);
         b.place(DEST_PICK, right - pick, y, pick, button, on);
         let edit = s(20);
@@ -450,6 +614,27 @@ impl MainWindow {
         y += s(56);
         b.place(COPY, left, y, s(130), s(38), on);
         b.place(MOVE, left + s(138), y, s(130), s(38), on);
+        b.place(REVIEW, left, y + s(48), b.get(REVIEW).width(), s(28), on);
+
+        // Histórico
+        let on = page == PAGE_HISTORY;
+        self.history_area.set(rect(left, bar + s(60), right, h - s(72)));
+        if let Some(l) = self.history_list.get() {
+            let r = self.history_area.get();
+            if on && l.count() > 0 {
+                l.place(rect(r.left + 1, r.top + 1, r.right - 2, r.bottom - 2));
+            } else {
+                l.hide();
+            }
+        }
+        let mut x = left;
+        for id in [REPEAT, OPEN_DEST, FORGET] {
+            let bw = b.get(id).width();
+            b.place(id, x, h - s(56), bw, button, on);
+            x += bw + s(6);
+        }
+        let bw = b.get(FORGET_ALL).width();
+        b.place(FORGET_ALL, right - bw, h - s(56), bw, button, on);
 
         // Limpar pacotes
         let on = page == PAGE_CLEAN;
@@ -509,6 +694,13 @@ impl MainWindow {
                 self.paint_copy(c, left, right);
                 c.text(&app().busy_text(), busy, Font::Text, MUTED, LEFT);
             }
+            PAGE_HISTORY => {
+                let area = self.history_area.get();
+                c.round(area, s(4), FIELD, Some(LINE));
+                if app().history().records.is_empty() {
+                    c.text("As cópias que terminarem aparecem aqui", area, Font::Text, MUTED, CENTER);
+                }
+            }
             PAGE_CLEAN => {
                 let help = "Escolha uma pasta para localizar node_modules, .venv, __pycache__, vendor e \
                             similares dentro dela. Você vê a lista e o tamanho antes de confirmar a exclusão.";
@@ -528,7 +720,6 @@ impl MainWindow {
         self.frame.draw(self.hwnd.get(), c, r, "BeCopy");
     }
     fn paint_copy(&self, c: &Canvas, left: i32, right: i32) {
-        const SHOWN: usize = 6;
         let area = self.drop_area.get();
         c.round(area, s(8), FIELD, None);
         c.outline(area, EDGE, s(1).max(1), true);
@@ -538,18 +729,6 @@ impl MainWindow {
             c.text("Arraste arquivos e pastas para cá", above, Font::Text, INK, CENTER);
             let below = RECT { top: area.top + s(24), ..area };
             c.text("ou use os botões abaixo", below, Font::Small, MUTED, CENTER);
-        }
-        let line = |i: usize| {
-            let y = area.top + s(10) + s(22) * i as i32;
-            rect(area.left + s(14), y, area.right - s(14), y + s(22))
-        };
-        let shown = if sources.len() > SHOWN { SHOWN - 1 } else { sources.len() };
-        for (i, p) in sources[..shown].iter().enumerate() {
-            c.text(&p.display().to_string(), line(i), Font::Text, INK, LEFT);
-        }
-        if shown < sources.len() {
-            let more = plural((sources.len() - shown) as u64, "item", "itens");
-            c.text(&format!("e mais {more}"), line(shown), Font::Text, MUTED, LEFT);
         }
         let dest = self.dest_area.get();
         c.text("Destino", rect(left, dest.top - s(26), right, dest.top - s(2)), Font::Small, MUTED, LEFT);
@@ -670,6 +849,7 @@ impl MainWindow {
                 }
             }
             WM_CTLCOLOREDIT => return field_colors(w as _),
+            WM_NOTIFY => return self.notified(l),
             WM_COMMAND => {
                 let (id, event) = (w as u16, (w >> 16) as u32);
                 if event == EN_CHANGE && !self.hwnd.get().is_null() {
@@ -713,6 +893,7 @@ impl MainWindow {
                     win::set_font(e, new_font(14, 400));
                     delete_font(old);
                 }
+                [&self.source_list, &self.history_list].iter().filter_map(|l| l.get()).for_each(List::scale);
                 self.layout();
                 return 0;
             }
@@ -728,6 +909,35 @@ impl MainWindow {
             _ => {}
         }
         win::default_proc(h, m, w, l)
+    }
+    /// Avisos das listas de itens e do histórico.
+    fn notified(&self, l: LPARAM) -> LRESULT {
+        let source = |row: usize, _| {
+            let all = self.sources.borrow();
+            (all.get(row).map_or(String::new(), |p| p.display().to_string()), INK)
+        };
+        if let Some((answer, event)) = self.source_list.get().and_then(|s| s.notify(l, source)) {
+            match event {
+                Some(Event::Selected) => self.sync_lists(),
+                Some(Event::Delete) => self.remove_sources(),
+                _ => {}
+            }
+            return answer;
+        }
+        let record = |row: usize, column| {
+            let history = app().history();
+            history.records.get(row).map_or((String::new(), INK), |r| record_cell(r, column))
+        };
+        let Some((answer, event)) = self.history_list.get().and_then(|h| h.notify(l, record)) else {
+            return 0;
+        };
+        match event {
+            Some(Event::Selected) => self.sync_lists(),
+            Some(Event::Open(_)) => self.repeat(),
+            Some(Event::Delete) => self.forget_selected(),
+            _ => {}
+        }
+        answer
     }
     /// Arquivos arrastados para a janela. Uma pasta solta sobre "Destino" vira o destino.
     fn dropped(&self, w: WPARAM) {
@@ -751,7 +961,7 @@ impl MainWindow {
         let h = self.hwnd.get();
         let change = |f: &dyn Fn(&mut Settings)| app().change(|c| f(c));
         match id {
-            PAGE_COPY..=PAGE_TRAY => {
+            _ if PAGES.iter().any(|p| p.0 == id) => {
                 self.set_page(id);
                 self.layout();
             }
@@ -771,18 +981,28 @@ impl MainWindow {
                     win::message_box(h, msg, MB_ICONINFORMATION);
                 }
             },
-            CLEAR => self.sources.borrow_mut().clear(),
+            REMOVE => self.remove_sources(),
+            CLEAR => {
+                self.sources.borrow_mut().clear();
+                self.sources_changed();
+            }
+            FAVORITES => self.favorites_menu(),
+            REPEAT => self.repeat(),
+            OPEN_DEST => self.open_dest(),
+            FORGET => self.forget_selected(),
+            FORGET_ALL => self.forget_all(),
             DEST_PICK => {
                 if let Some(p) = dialogs::browse(h, true, false).first() {
                     win::set_text(self.dest.get(), p);
                 }
             }
             COPY | MOVE => {
+                let Some(dest) = self.destination() else { return };
                 let sources = std::mem::take(&mut *self.sources.borrow_mut());
-                if let Some(dest) = self.destination()
-                    && !sources.is_empty()
-                {
-                    app().copy(sources, dest, id == MOVE);
+                self.sources_changed();
+                if !sources.is_empty() {
+                    let review = app().settings().review;
+                    app().copy(sources, dest, id == MOVE, review);
                 }
             }
             REPORT => {
@@ -803,6 +1023,8 @@ impl MainWindow {
                     app().windows().iter().filter(|w| w.active()).for_each(|w| w.start_now());
                 }
             }
+            REVIEW => change(&|c| c.review = !c.review),
+            KEEP_HISTORY => change(&|c| c.history = !c.history),
             AUTO_START => win::set_runs_at_startup(!win::runs_at_startup()),
             AUTO_TEST => self.set_auto_test(!self.auto_test.get()),
             RESET => self.reset(),
@@ -836,8 +1058,12 @@ impl MainWindow {
     fn reset(&self) {
         let ask = "Voltar todas as opções ao padrão?";
         if win::message_box(self.hwnd.get(), ask, MB_YESNO | MB_ICONQUESTION) == IDYES {
-            // O aviso da bandeja não é uma opção: quem já viu não precisa ver de novo.
-            app().set_explorer(|c| *c = Settings { tray_notice: c.tray_notice, ..Settings::default() });
+            // O aviso da bandeja não é uma opção: quem já viu não precisa ver de novo. Os favoritos
+            // também não.
+            app().set_explorer(|c| {
+                let favorites = std::mem::take(&mut c.favorites);
+                *c = Settings { tray_notice: c.tray_notice, favorites, ..Settings::default() };
+            });
             win::set_text(self.exclude.get(), "");
             win::set_runs_at_startup(false);
             self.set_auto_test(true);
@@ -853,6 +1079,34 @@ fn has_extension() -> bool {
     thread_local!(static FOUND: bool = std::env::current_exe()
         .is_ok_and(|p| p.with_file_name(explorer::LIBRARY).is_file()));
     FOUND.with(|f| *f)
+}
+/// O que o histórico mostra em uma célula.
+fn record_cell(r: &Record, column: usize) -> Content {
+    let files = plural(r.files, "arquivo", "arquivos");
+    match column {
+        0 => (win::when(r.when), MUTED),
+        1 => {
+            let name = |p: &PathBuf| {
+                p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+            };
+            let mut what = r.sources.first().map(name).unwrap_or_default();
+            if r.source_count > 1 {
+                what += &format!(" e mais {}", r.source_count - 1);
+            }
+            let dest = r.dest.display();
+            let text = match r.action {
+                Action::Copy => format!("Copiou {what} para {dest}"),
+                Action::Move => format!("Moveu {what} para {dest}"),
+                Action::Clean => format!("Limpou pacotes de {what}"),
+            };
+            (text, INK)
+        }
+        _ => match r.outcome {
+            Outcome::Cancelled => (format!("Cancelado após {files}"), AMBER),
+            Outcome::Failed => (format!("{files}, {}", plural(r.failed, "falha", "falhas")), RED),
+            Outcome::Done => (format!("{files}, {}", bytes(r.bytes)), GREEN),
+        },
+    }
 }
 impl DiskRow {
     fn key(&self) -> Option<&String> {

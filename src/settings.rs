@@ -44,6 +44,14 @@ pub struct Settings {
     pub startup: Startup,
     /// Mostra o gráfico e os detalhes na janela de andamento.
     pub details: bool,
+    /// Mostra a lista de arquivos na janela de andamento.
+    pub file_list: bool,
+    /// Mostra a lista antes de uma cópia pedida em "Nova cópia".
+    pub review: bool,
+    /// Guarda as operações no histórico.
+    pub history: bool,
+    /// Pastas favoritas, na ordem em que foram acrescentadas.
+    pub favorites: Vec<String>,
     /// Itens visíveis no menu da bandeja, um bit para cada.
     pub tray_menu: u32,
     /// Já avisou que o programa continua na bandeja depois de fechar a janela.
@@ -66,6 +74,10 @@ impl Default for Settings {
             profile: Profile::Auto,
             startup: Startup::Tray,
             details: true,
+            file_list: false,
+            review: false,
+            history: true,
+            favorites: Vec::new(),
             tray_menu: 0x1BF,
             tray_notice: false,
         }
@@ -147,6 +159,18 @@ impl Settings {
         let like_windows = Settings { dedup, exclude: String::new(), skip_installers: false, ..self.clone() };
         like_windows.options(sources, dest, move_files)
     }
+    /// O Windows não diferencia maiúsculas, nem a barra no fim.
+    pub fn is_favorite(&self, folder: &str) -> bool {
+        self.favorites.iter().any(|f| same_folder(f, folder))
+    }
+    /// Acrescenta uma pasta às favoritas ou, se ela já estiver lá, tira.
+    pub fn toggle_favorite(&mut self, folder: &str) {
+        if self.is_favorite(folder) {
+            self.favorites.retain(|f| !same_folder(f, folder));
+        } else if !folder.is_empty() && !folder.contains(char::is_control) {
+            self.favorites.push(folder.into());
+        }
+    }
 
     fn encode(&self) -> String {
         let lines = [
@@ -164,10 +188,15 @@ impl Settings {
             ("profile", name(PROFILE, self.profile)),
             ("startup", name(STARTUP, self.startup)),
             ("details", name(SWITCH, self.details)),
+            ("file-list", name(SWITCH, self.file_list)),
+            ("review", name(SWITCH, self.review)),
+            ("history", name(SWITCH, self.history)),
             ("tray-menu", &self.tray_menu.to_string()),
             ("tray-notice", name(SWITCH, self.tray_notice)),
         ];
-        lines.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect()
+        // Uma linha por pasta favorita.
+        let favorites = self.favorites.iter().map(|f| ("favorite", f.as_str()));
+        lines.into_iter().chain(favorites).map(|(k, v)| format!("{k}\t{v}\n")).collect()
     }
     fn decode(text: &str) -> Settings {
         let mut s = Settings::default();
@@ -187,6 +216,10 @@ impl Settings {
                 "profile" => set(PROFILE, value, &mut s.profile),
                 "startup" => set(STARTUP, value, &mut s.startup),
                 "details" => set(SWITCH, value, &mut s.details),
+                "file-list" => set(SWITCH, value, &mut s.file_list),
+                "review" => set(SWITCH, value, &mut s.review),
+                "history" => set(SWITCH, value, &mut s.history),
+                "favorite" if !s.is_favorite(value) => s.favorites.push(value.into()),
                 "tray-menu" => s.tray_menu = value.parse().unwrap_or(s.tray_menu),
                 "tray-notice" => set(SWITCH, value, &mut s.tray_notice),
                 _ => {}
@@ -196,9 +229,26 @@ impl Settings {
     }
 }
 
+fn same_folder(a: &str, b: &str) -> bool {
+    let key = |s: &str| s.trim_end_matches(['\\', '/']).to_lowercase();
+    key(a) == key(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorites_do_not_repeat() {
+        let mut s = Settings::default();
+        s.toggle_favorite(r"D:\Backup");
+        s.toggle_favorite(r"E:\");
+        s.toggle_favorite("com\tquebra");
+        assert_eq!(Settings::decode(&s.encode()).favorites, [r"D:\Backup", r"E:\"]);
+        assert!(s.is_favorite(r"d:\backup\"));
+        s.toggle_favorite(r"d:\backup\");
+        assert_eq!(s.favorites, [r"E:\"]);
+    }
 
     #[test]
     fn round_trip_and_bad_values() {
@@ -213,6 +263,9 @@ mod tests {
             explorer: true,
             explorer_menu: true,
             explorer_dedup: true,
+            file_list: true,
+            review: true,
+            history: false,
             tray_menu: 5,
             ..Default::default()
         };
