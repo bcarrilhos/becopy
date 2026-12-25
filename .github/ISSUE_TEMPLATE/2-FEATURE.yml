@@ -26,6 +26,8 @@ body:
         - Copiar e mover
         - Pastas de pacotes
         - Arquivos repetidos
+        - Fila, lista de arquivos e histórico
+        - Checksums e exclusão segura
         - Integração com o Explorer ou outro gerenciador de arquivos
         - Janela
         - Terminal

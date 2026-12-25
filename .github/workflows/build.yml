@@ -62,7 +62,10 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           dir=becopy-$version-${{ matrix.name }}
           mkdir -p "$dir" dist
-          cp README.md LICENSE "$dir/"
+          cp LICENSE "$dir/"
+          # As imagens não vão no pacote: o README aponta para as da mesma versão no GitHub.
+          images="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/v$version/docs/images/"
+          sed "s#(docs/images/#($images#" README.md > "$dir/README.md"
           if [ "$RUNNER_OS" = Windows ]; then
             cp target/${{ matrix.target }}/release/becopy{.exe,-gui.exe,_explorer.dll} "$dir/"
             7z a "dist/$dir.zip" "$dir"

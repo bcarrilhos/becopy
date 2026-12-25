@@ -40,13 +40,13 @@ O vínculo de arquivos repetidos depende de o sistema de arquivos aceitar hardli
 
 ## Instalar
 
-Baixe em [Releases](https://github.com/bcarrilhos/becopy/releases) o ZIP para Windows ou o `.tar.gz` para Linux. No ZIP, `becopy-gui.exe` é o programa com janela e `becopy.exe`, o de terminal. Nenhum precisa de instalação. Se preferir, [compile você mesmo](#compilar).
+Baixe em [Releases](https://github.com/bcarrilhos/becopy/releases) o ZIP para Windows ou o `.tar.gz` para Linux. No ZIP, `becopy-gui.exe` é o programa com janela e `becopy.exe`, o de terminal. Extraia tudo para uma pasta só. Nenhum precisa de instalação. Se preferir, [compile você mesmo](#compilar).
 
 No Windows, os executáveis ainda não têm assinatura digital, então o SmartScreen deve avisar na primeira vez.
 
 ## Usar a janela
 
-Arraste arquivos e pastas para a janela, escolha o destino e clique em Copiar ou Mover. Para gravar em vários destinos ao mesmo tempo, separe com ponto e vírgula. Cada operação abre a própria janela, com gráfico de velocidade, pausa e cancelamento. Fechada a janela principal, o programa continua na bandeja, ao lado do relógio.
+Arraste arquivos e pastas para a janela, escolha o destino e clique em Copiar ou Mover. Para gravar em vários destinos ao mesmo tempo, separe com ponto e vírgula. Cada operação abre a própria janela, com gráfico de velocidade, pausa e cancelamento.
 
 ![Janela principal](docs/images/window-main.png)
 
@@ -72,9 +72,21 @@ O Histórico guarda as últimas 500 operações feitas pela janela: data, itens 
 
 A estrela ao lado do destino guarda e mostra as pastas favoritas. Elas também aparecem em "Colar arquivos copiados em", no menu da bandeja, se você ligar esse item.
 
+### Limpar pacotes pela janela
+
+Escolha uma pasta, e a página lista os pacotes encontrados com o tamanho de cada um. Nada é excluído antes de você confirmar.
+
+![Limpar pacotes](docs/images/window-clean.png)
+
+### Bandeja
+
+Fechada a janela principal, o programa continua ao lado do relógio. O menu de lá pausa, cancela e mostra as cópias em andamento, e você escolhe o que mais aparece nele.
+
+![Menu da bandeja](docs/images/window-tray.png)
+
 ### Relatório e opções
 
-O que falhar aparece em um relatório, que pode ser salvo em CSV, e dá para tentar de novo só essa parte. As Opções guardam as preferências e testam a velocidade dos discos:
+O que falhar aparece em um relatório, que pode ser salvo em CSV, e dá para tentar de novo só essa parte. As Opções guardam o que fazer com pacotes e arquivos repetidos, a conferência, a fila, os checksums, o desempenho e o comando do fim. Também testam a velocidade dos discos:
 
 ![Opções](docs/images/window-options.png)
 
