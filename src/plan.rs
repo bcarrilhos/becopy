@@ -5,13 +5,13 @@ use crate::error::describe;
 use crate::packages::{self, Category};
 use crate::paths::{self, name_key};
 use crate::platform::{self, Attrs, DiskInfo};
-use crate::{Disk, Options};
+use crate::{Disk, Options, Policy};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 
 /// Tipo de uma linha do relatório.
@@ -51,6 +51,8 @@ pub(crate) struct Dir {
     /// `None` em raízes de disco, cujos atributos não fazem sentido em uma pasta.
     pub attrs: Option<Attrs>,
     pub create: bool,
+    /// Já foi criada por esta operação.
+    pub made: bool,
     pub root: usize,
 }
 /// Um item escolhido pelo usuário.
@@ -67,6 +69,19 @@ pub(crate) struct Root {
 pub(crate) struct PackageDir {
     pub path: PathBuf,
     pub root: usize,
+}
+
+/// O que a leitura já encontrou, para mostrar enquanto ela não termina.
+#[derive(Debug, Default)]
+pub struct Found {
+    pub files: AtomicU64,
+    pub bytes: AtomicU64,
+}
+impl Found {
+    pub(crate) fn add(&self, files: u64, bytes: u64) {
+        self.files.fetch_add(files, Relaxed);
+        self.bytes.fetch_add(bytes, Relaxed);
+    }
 }
 
 /// O que uma operação vai fazer. Nada foi alterado ainda.
@@ -92,7 +107,11 @@ pub struct Plan {
 impl Plan {
     /// Lê todas as origens. Erros de leitura entram em `issues`; só um caminho de destino
     /// inválido impede o plano.
-    pub fn scan(mut options: Options, cancel: &AtomicBool) -> io::Result<Plan> {
+    pub fn scan(options: Options, cancel: &AtomicBool) -> io::Result<Plan> {
+        Plan::scan_counting(options, cancel, &Found::default())
+    }
+    /// Como [`Plan::scan`], somando em `found` o que vai encontrando.
+    pub fn scan_counting(mut options: Options, cancel: &AtomicBool, found: &Found) -> io::Result<Plan> {
         options.verify |= options.move_files; // nunca apagar a origem sem conferir o destino
         options.dest = paths::full(&options.dest)?;
         let base = paths::nearest(&options.dest).to_path_buf();
@@ -119,7 +138,7 @@ impl Plan {
         let dest_real = paths::planned(&plan.options.dest);
         let mut used = HashSet::new();
         for source in plan.options.sources.clone() {
-            plan.add_root(&source, &dest_real, volume, &mut used, cancel);
+            plan.add_root(&source, &dest_real, volume, &mut used, cancel, found);
         }
         let wait = plan.worth_waiting();
         plan.tested = learning.finish(wait, cancel, [&mut plan.src_disk, &mut plan.dst_disk]);
@@ -127,6 +146,21 @@ impl Plan {
         Ok(plan)
     }
 
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+    /// O que fazer com os arquivos que já existem no destino.
+    pub fn set_policy(&mut self, policy: Policy) {
+        self.options.policy = policy;
+    }
+    /// Ao mover, excluir da origem os pacotes deixados de fora?
+    pub fn set_purge(&mut self, purge: bool) {
+        self.options.purge = purge;
+    }
+    /// Pastas de pacotes deixadas de fora.
+    pub fn packages(&self) -> impl Iterator<Item = &Path> {
+        self.packages.iter().map(|p| p.path.as_path())
+    }
     pub fn file_count(&self) -> usize {
         self.files.len()
     }
@@ -176,6 +210,7 @@ impl Plan {
         dest_volume: Option<u64>,
         used: &mut HashSet<OsString>,
         cancel: &AtomicBool,
+        found: &Found,
     ) {
         let (src, meta) = match paths::full(source).and_then(|p| p.symlink_metadata().map(|m| (p, m))) {
             Ok(x) => x,
@@ -223,7 +258,9 @@ impl Plan {
             if !meta.is_file() && !meta.is_symlink() {
                 return self.warn(&src, SPECIAL_SKIPPED);
             }
-            self.files.push(entry(src, dst, &meta, there.is_some(), root));
+            let file = entry(src, dst, &meta, there.is_some(), root);
+            found.add(1, file.size);
+            self.files.push(file);
             return;
         }
         if there.as_ref().is_some_and(|m| !m.is_dir()) {
@@ -231,15 +268,22 @@ impl Plan {
             return self.error(&src, NAME_TAKEN);
         }
         let attrs = (!drive).then(|| Attrs::of(&meta));
-        self.dirs.push(Dir { src: src.clone(), dst: dst.clone(), attrs, create: there.is_none(), root });
+        self.dirs.push(Dir {
+            src: src.clone(),
+            dst: dst.clone(),
+            attrs,
+            create: there.is_none(),
+            made: false,
+            root,
+        });
         // Se a própria pasta escolhida é um pacote, foi de propósito: copia inteira.
         let chosen = packages::classify(&src).is_some();
         let task = Task { src, dst, existed: there.is_some(), filter: !chosen, root };
-        self.walk(task, cancel);
+        self.walk(task, cancel, found);
     }
 
     /// Percorre uma árvore com algumas threads. Em HD, com uma só.
-    fn walk(&mut self, first: Task, cancel: &AtomicBool) {
+    fn walk(&mut self, first: Task, cancel: &AtomicBool, count: &Found) {
         struct Shared {
             queue: Vec<Task>,
             walking: usize,
@@ -249,13 +293,16 @@ impl Plan {
         let wake = Condvar::new();
         let options = &self.options;
         let work = || {
-            let mut all = Found::default();
+            let mut all = Part::default();
             let mut s = shared.lock().unwrap();
             loop {
                 if let Some(task) = s.queue.pop() {
                     s.walking += 1;
                     drop(s);
+                    let from = all.files.len();
                     let sub = read_dir(&task, options, cancel, &mut all);
+                    let new = &all.files[from..];
+                    count.add(new.len() as u64, new.iter().map(|f| f.size).sum());
                     s = shared.lock().unwrap();
                     s.walking -= 1;
                     s.queue.extend(sub);
@@ -267,7 +314,7 @@ impl Plan {
                 }
             }
         };
-        let found: Vec<Found> = std::thread::scope(|scope| {
+        let found: Vec<Part> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
             handles.into_iter().map(|h| h.join().expect("a leitura das pastas falhou")).collect()
         });
@@ -317,7 +364,7 @@ struct Task {
 }
 /// O que uma thread de leitura encontrou.
 #[derive(Default)]
-struct Found {
+struct Part {
     files: Vec<Entry>,
     dirs: Vec<Dir>,
     packages: Vec<PackageDir>,
@@ -329,7 +376,7 @@ struct Found {
     /// Raízes em que algo não pôde ser lido.
     broken: HashSet<usize>,
 }
-impl Found {
+impl Part {
     fn error(&mut self, path: &Path, msg: String, root: usize) {
         self.failed += 1;
         self.broken.insert(root);
@@ -343,7 +390,7 @@ impl Found {
 }
 
 /// Lê uma pasta e devolve as subpastas a ler.
-fn read_dir(t: &Task, o: &Options, cancel: &AtomicBool, out: &mut Found) -> Vec<Task> {
+fn read_dir(t: &Task, o: &Options, cancel: &AtomicBool, out: &mut Part) -> Vec<Task> {
     let mut sub = Vec::new();
     if cancel.load(Relaxed) {
         return sub;
@@ -405,7 +452,14 @@ fn read_dir(t: &Task, o: &Options, cancel: &AtomicBool, out: &mut Found) -> Vec<
             }
             let create = there.is_none();
             let attrs = Some(Attrs::of(&meta));
-            out.dirs.push(Dir { src: src.clone(), dst: dst.clone(), attrs, create, root: t.root });
+            out.dirs.push(Dir {
+                src: src.clone(),
+                dst: dst.clone(),
+                attrs,
+                create,
+                made: false,
+                root: t.root,
+            });
             sub.push(Task { src, dst, existed: !create, filter: t.filter, root: t.root });
         } else if meta.is_file() || (meta.is_symlink() && platform::COPIES_LINKS) {
             out.files.push(entry(src, dst, &meta, there.is_some(), t.root));

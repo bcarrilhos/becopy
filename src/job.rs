@@ -15,12 +15,12 @@ use crate::eta::Eta;
 use crate::plan::{Dir, Entry, Issue, Kind, PackageDir, Plan, Root};
 use crate::platform::{self, Attrs, read_full, write_full};
 use crate::tuner::{self, Shape, Tuner};
-use crate::{Dedup, Options, Policy, packages, paths};
+use crate::{Dedup, Options, Policy, Profile, packages, paths};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -30,6 +30,8 @@ use xxhash_rust::xxh3::xxh3_128;
 const DEDUP_MIN: u64 = 64 * 1024;
 /// Amostra lida do começo e do fim de arquivos grandes, para achar candidatos a repetido.
 const PROBE: usize = 64 * 1024;
+/// Pontos guardados para o gráfico de velocidade.
+const HISTORY_MAX: usize = 1000;
 /// Diferença de datas que ainda conta como igual. É a precisão do FAT.
 const TOLERANCE: Duration = Duration::from_secs(2);
 
@@ -62,18 +64,35 @@ pub struct Snapshot {
     /// Tempo de cópia, sem contar pausas.
     pub seconds: f64,
     pub threads: usize,
+    /// Arquivo em que alguma thread está agora.
+    pub current: Option<PathBuf>,
+    /// Uso da máquina inteira, em porcentagem.
+    pub cpu: u8,
+    pub memory: u8,
+    /// Está excluindo da origem os pacotes que ficaram de fora.
+    pub purging: bool,
+    /// Arquivos de pacotes já excluídos.
+    pub purged_files: u64,
+}
+/// Um ponto do gráfico de velocidade.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    /// Progresso da operação naquele instante, de 0 a 1.
+    pub at: f32,
+    /// Bytes de trabalho por segundo.
+    pub speed: f32,
 }
 
 /// Uma operação em andamento. Todos os métodos podem ser chamados de qualquer thread.
 pub struct Job {
     inner: Arc<Inner>,
-    main: Option<JoinHandle<()>>,
+    main: Mutex<Option<JoinHandle<()>>>,
 }
 impl Job {
     pub fn start(plan: Plan) -> Job {
         let inner = Arc::new(Inner::new(&plan));
         let run = inner.clone();
-        Job { inner, main: Some(std::thread::spawn(move || run.run(plan))) }
+        Job { inner, main: Mutex::new(Some(std::thread::spawn(move || run.run(plan)))) }
     }
     /// Pausa ou continua. Blocos já em andamento terminam antes de parar.
     pub fn pause(&self, on: bool) {
@@ -91,10 +110,31 @@ impl Job {
     pub fn finished(&self) -> bool {
         self.inner.finished.load(Relaxed)
     }
-    pub fn wait(&mut self) {
-        if let Some(h) = self.main.take() {
+    /// Espera terminar. Só uma thread por vez pode esperar; as outras voltam na hora.
+    pub fn wait(&self) {
+        let main = self.main.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = main {
             let _ = h.join();
         }
+    }
+    /// Muda quanto da máquina a operação pode usar. Vale a partir da próxima medição.
+    pub fn set_profile(&self, profile: Profile) {
+        self.inner.profile.store(profile as u8, Relaxed);
+    }
+    /// Velocidade ao longo da operação.
+    pub fn history(&self) -> Vec<Sample> {
+        self.inner.lock().history.clone()
+    }
+    /// Plano com o que falhou, para tentar de novo sem reler as origens. `None` se não há o que
+    /// tentar, se a operação foi cancelada ou se ainda não terminou.
+    pub fn retry_plan(&self) -> Option<Plan> {
+        if !self.finished() || self.inner.is_cancelled() {
+            return None;
+        }
+        self.inner.lock().leftover.take()
+    }
+    pub fn can_retry(&self) -> bool {
+        self.finished() && !self.inner.is_cancelled() && self.inner.lock().leftover.is_some()
     }
     pub fn snapshot(&self) -> Snapshot {
         self.inner.snapshot()
@@ -124,6 +164,8 @@ struct Counters {
     dup_bytes: AtomicU64,
     purged: AtomicU64,
     kept: AtomicU64,
+    /// Arquivos de pacotes excluídos.
+    removed: AtomicU64,
 }
 
 /// Um arquivo na fila, com o que já se decidiu sobre ele.
@@ -227,7 +269,16 @@ struct State {
     /// Arquivos grandes sendo abertos ou mudando de fase.
     opening: usize,
     known: HashMap<Key, Known>,
+    /// Raízes com alguma falha que não é de um arquivo da lista `failed`.
     failed_roots: HashSet<usize>,
+    /// Arquivos que falharam de vez.
+    failed: Vec<Entry>,
+    /// O que sobrou para uma nova tentativa.
+    leftover: Option<Plan>,
+    /// Último arquivo pequeno entregue a uma thread.
+    current: Option<PathBuf>,
+    cpu: u8,
+    history: Vec<Sample>,
     issues: Vec<Issue>,
     workers: Vec<JoinHandle<()>>,
     /// Threads com trabalho agora, e quantas delas em arquivos grandes.
@@ -245,6 +296,9 @@ struct State {
 
 struct Inner {
     options: Options,
+    /// Um [`Profile`], que pode mudar durante a operação.
+    profile: AtomicU8,
+    purging: AtomicBool,
     shape: Shape,
     excluded: u64,
     state: Mutex<State>,
@@ -271,6 +325,11 @@ impl Inner {
             opening: 0,
             known: HashMap::new(),
             failed_roots: HashSet::new(),
+            failed: Vec::new(),
+            leftover: None,
+            current: None,
+            cpu: 0,
+            history: Vec::new(),
             issues: plan.issues.clone(),
             workers: Vec::new(),
             busy: 0,
@@ -290,6 +349,8 @@ impl Inner {
         n.total.store(plan.files.iter().map(|f| f.size).sum(), Relaxed);
         Inner {
             options: plan.options.clone(),
+            profile: AtomicU8::new(plan.options.profile as u8),
+            purging: AtomicBool::new(false),
             shape: Shape::new(&plan.src_disk, &plan.dst_disk),
             excluded: plan.excluded,
             state: Mutex::new(state),
@@ -305,6 +366,9 @@ impl Inner {
     /// Um pânico em outra thread cancela a operação (ver `worker`), então o estado continua útil.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn profile(&self) -> Profile {
+        [Profile::Light, Profile::Auto, Profile::Max][self.profile.load(Relaxed) as usize]
     }
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
@@ -322,22 +386,47 @@ impl Inner {
     // ------------------------------------------------------------ roteiro
 
     fn run(self: Arc<Self>, mut plan: Plan) {
-        if !self.is_cancelled() {
-            self.prepare(&mut plan);
-        }
-        if !self.is_cancelled() {
+        let ready = !self.is_cancelled() && self.prepare(&mut plan);
+        if ready && !self.is_cancelled() {
             self.copy_all(&plan);
         }
-        if !self.is_cancelled() && self.options.move_files {
+        if ready && !self.is_cancelled() && self.options.move_files {
             self.purge(&plan.packages, &plan.roots);
         }
-        self.finish_dirs(&mut plan.dirs);
-        self.lock().speed = 0.0;
+        if ready {
+            self.finish_dirs(&mut plan.dirs);
+        }
+        let mut s = self.lock();
+        s.speed = 0.0;
+        s.leftover = self.leftover(&mut s, plan);
+        drop(s);
         self.finished.store(true, Relaxed);
     }
 
-    /// Última etapa antes de copiar. Até aqui nada foi gravado no destino.
-    fn prepare(&self, plan: &mut Plan) {
+    /// Transforma o plano já executado em um plano só com o que falhou.
+    fn leftover(&self, s: &mut State, mut plan: Plan) -> Option<Plan> {
+        if s.failed.is_empty() {
+            return None;
+        }
+        plan.files = std::mem::take(&mut s.failed);
+        // Saem do relatório as falhas que serão tentadas; as da leitura continuam lá.
+        let mut again: HashSet<&Path> = plan.files.iter().map(|f| f.src.as_path()).collect();
+        again.insert(&plan.options.dest);
+        again.extend(plan.dirs.iter().filter(|d| !d.made).map(|d| d.dst.as_path()));
+        again.extend(plan.packages.iter().map(|p| p.path.as_path()));
+        plan.issues = s.issues.iter().filter(|i| !again.contains(i.path.as_path())).cloned().collect();
+        plan.packages.retain(|p| paths::exists(&p.path));
+        for (i, r) in plan.roots.iter_mut().enumerate() {
+            r.whole = false;
+            r.failed = s.failed_roots.contains(&i);
+        }
+        plan.options.profile = self.profile();
+        Some(plan)
+    }
+
+    /// Última etapa antes de copiar. Até aqui nada foi gravado no destino. `false` se o destino não
+    /// pôde ser aberto.
+    fn prepare(&self, plan: &mut Plan) -> bool {
         let unread = plan.roots.iter().enumerate().filter(|(_, r)| r.failed).map(|(i, _)| i);
         self.lock().failed_roots.extend(unread);
         if (!plan.files.is_empty() || !plan.dirs.is_empty())
@@ -346,10 +435,8 @@ impl Inner {
             let msg = Failure::io("Não foi possível abrir o destino")(e).message();
             self.issue(&self.options.dest, msg, Kind::Error);
             self.n.failed.fetch_add(plan.files.len().max(1) as u64, Relaxed);
-            self.lock().failed_roots.extend(0..plan.roots.len());
-            plan.files.clear();
-            plan.dirs.clear();
-            return;
+            self.lock().failed = plan.files.clone();
+            return false;
         }
         // Mover no mesmo volume, com a pasta inteira indo junto: basta renomear a raiz.
         let moved: Vec<bool> = plan
@@ -371,16 +458,15 @@ impl Inner {
 
         // Pais antes dos filhos.
         plan.dirs.sort_by_key(|d| d.dst.components().count());
-        for d in plan.dirs.iter_mut().filter(|d| d.create) {
+        for d in plan.dirs.iter_mut().filter(|d| d.create && !d.made) {
             if self.is_cancelled() {
-                return;
+                return true;
             }
             match platform::create_dir(&d.dst) {
-                Ok(()) => {}
+                Ok(()) => d.made = true,
                 // Alguém criou a pasta depois da leitura. Não é nossa, então as datas ficam.
                 Err(e) if e.kind() == ErrorKind::AlreadyExists && is_real_dir(&d.dst) => d.create = false,
                 Err(e) => {
-                    d.create = false;
                     self.n.failed.fetch_add(1, Relaxed);
                     self.lock().failed_roots.insert(d.root);
                     let msg = Failure::io("Não foi possível criar a pasta")(e).message();
@@ -388,15 +474,14 @@ impl Inner {
                 }
             }
         }
+        true
     }
 
     /// Copia os arquivos e só volta quando todos tiverem um resultado ou a operação for cancelada.
     fn copy_all(self: &Arc<Self>, plan: &Plan) {
         let limit = |buffers| match self.options.threads {
             Some(n) => n.clamp(1, tuner::MAX_THREADS),
-            None => {
-                tuner::limit(self.options.profile, &plan.src_disk, &plan.dst_disk, self.shape.chunk, buffers)
-            }
+            None => tuner::limit(self.profile(), &plan.src_disk, &plan.dst_disk, self.shape.chunk, buffers),
         };
         {
             let mut s = self.lock();
@@ -479,11 +564,24 @@ impl Inner {
             let weight = (dt / 5.0).min(1.0);
             s.speed = if s.speed == 0.0 { bps } else { s.speed + (bps - s.speed) * weight };
             eta.record(dt, bps * dt, fps * dt);
+            s.cpu = tuner.cpu();
             let left = self.left();
             s.remaining = eta.update(dt, left.0 as f64, left.1 as f64);
+            let total = self.n.total.load(Relaxed) * (1 + u64::from(self.options.verify));
+            let at = if total == 0 { 0.0 } else { (b as f64 / total as f64).min(1.0) as f32 };
+            let speed = s.speed as f32;
+            s.history.push(Sample { at, speed });
+            if s.history.len() > HISTORY_MAX {
+                // Joga fora um ponto sim, um não: a curva continua a mesma, com menos detalhe.
+                let mut keep = false;
+                s.history.retain(|_| {
+                    keep = !keep;
+                    keep
+                });
+            }
             if self.options.threads.is_none() && !ending {
                 s.cap = limit(self.buffers.load(Relaxed));
-                s.target = tuner.tick(s.target, s.cap, self.options.profile, bps, fps);
+                s.target = tuner.tick(s.target, s.cap, self.profile(), bps, fps);
                 self.spawn_workers(&mut s);
                 self.wake.notify_all();
             }
@@ -496,15 +594,16 @@ impl Inner {
             self.n.kept.store(found.len() as u64, Relaxed);
             return;
         }
-        let failed = self.lock().failed_roots.clone();
-        let removed = AtomicU64::new(0);
+        self.purging.store(!found.is_empty(), Relaxed);
+        let mut failed = self.lock().failed_roots.clone();
+        failed.extend(self.lock().failed.iter().map(|f| f.root));
         for p in found {
             if self.is_cancelled() {
                 return;
             }
             let (msg, kind) = if failed.contains(&p.root) || !p.path.starts_with(&roots[p.root].src) {
                 ("Mantida na origem porque houve falha ao mover esta pasta", Kind::Warning)
-            } else if packages::remove(&p.path, &self.cancelled, &removed) {
+            } else if packages::remove(&p.path, &self.cancelled, &self.n.removed) {
                 ("Excluída da origem", Kind::Excluded)
             } else {
                 ("Não foi possível excluir tudo. Algum arquivo está em uso ou sem permissão", Kind::Warning)
@@ -520,7 +619,7 @@ impl Inner {
         // De dentro para fora, para que mexer no filho não altere a data do pai.
         dirs.sort_by_key(|d| std::cmp::Reverse(d.dst.components().count()));
         for d in dirs {
-            if let (true, Some(a)) = (d.create, &d.attrs) {
+            if let (true, Some(a)) = (d.made, &d.attrs) {
                 a.apply_dir(&d.dst);
             }
             if self.options.move_files && !self.is_cancelled() {
@@ -587,11 +686,13 @@ impl Inner {
                 return Some(Task::Open(item));
             }
         }
-        s.small.pop_front().map(Task::Small)
+        let item = s.small.pop_front()?;
+        s.current = Some(item.file.src.clone());
+        Some(Task::Small(item))
     }
 
     fn worker(self: Arc<Self>, id: usize) {
-        platform::lower_priority(self.options.profile);
+        platform::lower_priority(self.profile());
         let mut buffer = None;
         while let Some(task) = self.take(id, &mut buffer) {
             if buffer.is_none() {
@@ -730,7 +831,7 @@ impl Inner {
         }
         self.n.failed.fetch_add(1, Relaxed);
         self.n.total.fetch_sub(item.file.size, Relaxed);
-        s.failed_roots.insert(item.file.root);
+        s.failed.push(item.file.clone());
         s.issues.push(Issue { path: item.file.src.clone(), msg: f.message(), kind: Kind::Error });
         self.release_lead(&mut s, &mut item);
     }
@@ -1233,7 +1334,9 @@ impl Inner {
         let n = &self.n;
         let total = get(&n.total);
         let work_total = total * (1 + u64::from(self.options.verify));
+        let memory = platform::memory().filter(|m| m.total > 0);
         let s = self.lock();
+        let big = s.active.first().map(|a| a.big.item.file.src.clone());
         Snapshot {
             finished: self.finished.load(Relaxed),
             cancelled: self.is_cancelled(),
@@ -1256,6 +1359,11 @@ impl Inner {
             remaining: s.remaining,
             seconds: s.seconds,
             threads: s.target,
+            current: big.or_else(|| s.current.clone()),
+            cpu: s.cpu,
+            memory: memory.map_or(0, |m| (100 - 100 * m.available.min(m.total) / m.total) as u8),
+            purging: self.purging.load(Relaxed) && !self.finished.load(Relaxed),
+            purged_files: get(&n.removed),
         }
     }
 }

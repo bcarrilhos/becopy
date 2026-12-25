@@ -47,6 +47,17 @@ impl DiskInfo {
 
 // ---------------------------------------------------------------- arquivo
 
+/// Pasta do BeCopy para o usuário atual.
+pub(crate) fn user_dir() -> Option<PathBuf> {
+    let dir = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = if cfg!(windows) {
+        dir("LOCALAPPDATA")?
+    } else {
+        dir("XDG_STATE_HOME").or_else(|| Some(dir("HOME")?.join(".local/state")))?
+    };
+    Some(base.join("becopy"))
+}
+
 /// Um disco já testado.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Known {
@@ -75,13 +86,7 @@ impl Default for Catalog {
 impl Catalog {
     /// Onde o arquivo fica para o usuário atual.
     pub fn default_path() -> Option<PathBuf> {
-        let dir = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-        let base = if cfg!(windows) {
-            dir("LOCALAPPDATA")?
-        } else {
-            dir("XDG_STATE_HOME").or_else(|| Some(dir("HOME")?.join(".local/state")))?
-        };
-        Some(base.join("becopy").join("disks.tsv"))
+        Some(user_dir()?.join("disks.tsv"))
     }
     /// Lê o arquivo. Se não existir, começa vazio. Linhas que não entende são ignoradas.
     pub fn load(path: &Path) -> io::Result<Catalog> {
@@ -93,16 +98,9 @@ impl Catalog {
     }
     /// Relê o arquivo, aplica `change` e grava. O arquivo é trocado de uma vez, nunca pela metade.
     pub fn update(path: &Path, change: impl FnOnce(&mut Catalog)) -> io::Result<()> {
-        static N: AtomicU32 = AtomicU32::new(0);
         let mut c = Catalog::load(path)?;
         change(&mut c);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), N.fetch_add(1, Relaxed)));
-        std::fs::write(&tmp, c.encode()).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+        write_whole(path, &c.encode())
     }
     pub fn get(&self, disk: &DiskInfo) -> Option<&Known> {
         let key = disk.key()?;
@@ -155,6 +153,18 @@ impl Catalog {
         }
         c
     }
+}
+
+/// Grava um arquivo de texto de uma vez: quem ler nunca vê a metade.
+pub(crate) fn write_whole(path: &Path, text: &str) -> io::Result<()> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), N.fetch_add(1, Relaxed)));
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 // ---------------------------------------------------------------- discos ligados
