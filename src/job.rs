@@ -1,0 +1,1286 @@
+//! Execução de um plano.
+//!
+//! Etapas de `Inner::run`:
+//!   prepare       renomeia inteiro o que der e cria as pastas
+//!   worker        N threads copiam; o ajuste muda N conforme a velocidade e a folga da máquina
+//!   purge         ao mover, exclui da origem os pacotes que ficaram de fora
+//!   finish_dirs   acerta as datas das pastas e remove da origem as que ficaram vazias
+//!
+//! Arquivo pequeno é feito do começo ao fim por uma thread. Arquivo grande é dividido em blocos,
+//! lidos em paralelo e gravados em ordem, para o disco não preencher buracos com zeros.
+
+use crate::buffer::{Buffer, PAGE};
+use crate::error::{Cause, Failure, Reaction};
+use crate::plan::{Dir, Entry, Issue, Kind, PackageDir, Plan, Root};
+use crate::platform::{self, Attrs, read_full, write_full};
+use crate::tuner::{self, Shape, Tuner};
+use crate::{Dedup, Options, Policy, packages, paths};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use xxhash_rust::xxh3::xxh3_128;
+
+/// Abaixo disso não vale a pena vincular.
+const DEDUP_MIN: u64 = 64 * 1024;
+/// Amostra lida do começo e do fim de arquivos grandes, para achar candidatos a repetido.
+const PROBE: usize = 64 * 1024;
+/// Diferença de datas que ainda conta como igual. É a precisão do FAT.
+const TOLERANCE: Duration = Duration::from_secs(2);
+
+/// Retrato de uma operação em um instante.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub finished: bool,
+    pub cancelled: bool,
+    pub paused: bool,
+    /// Motivo de uma pausa feita pelo próprio motor, como disco cheio.
+    pub notice: Option<String>,
+    pub bytes_total: u64,
+    pub bytes_done: u64,
+    /// Cópia mais conferência, para o progresso.
+    pub work_total: u64,
+    pub work_done: u64,
+    pub files_total: u64,
+    pub files_done: u64,
+    pub files_skipped: u64,
+    pub files_failed: u64,
+    pub dup_files: u64,
+    pub dup_bytes: u64,
+    pub excluded: u64,
+    pub packages_purged: u64,
+    pub packages_kept: u64,
+    /// Bytes de trabalho por segundo.
+    pub speed: f64,
+    /// Tempo de cópia, sem contar pausas.
+    pub seconds: f64,
+    pub threads: usize,
+}
+
+/// Uma operação em andamento. Todos os métodos podem ser chamados de qualquer thread.
+pub struct Job {
+    inner: Arc<Inner>,
+    main: Option<JoinHandle<()>>,
+}
+impl Job {
+    pub fn start(plan: Plan) -> Job {
+        let inner = Arc::new(Inner::new(&plan));
+        let run = inner.clone();
+        Job { inner, main: Some(std::thread::spawn(move || run.run(plan))) }
+    }
+    /// Pausa ou continua. Blocos já em andamento terminam antes de parar.
+    pub fn pause(&self, on: bool) {
+        let mut s = self.inner.lock();
+        s.paused = on;
+        if !on {
+            s.notice = None;
+        }
+        self.inner.wake.notify_all();
+    }
+    /// Cancela. O que já foi concluído fica no destino; temporários são apagados.
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+    pub fn finished(&self) -> bool {
+        self.inner.finished.load(Relaxed)
+    }
+    pub fn wait(&mut self) {
+        if let Some(h) = self.main.take() {
+            let _ = h.join();
+        }
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        self.inner.snapshot()
+    }
+    pub fn issues(&self) -> Vec<Issue> {
+        self.inner.lock().issues.clone()
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
+        self.wait();
+    }
+}
+
+/// Contadores lidos pela interface. `copied` e `checked` guardam bytes.
+#[derive(Default)]
+struct Counters {
+    total: AtomicU64,
+    copied: AtomicU64,
+    checked: AtomicU64,
+    files: AtomicU64,
+    done: AtomicU64,
+    skipped: AtomicU64,
+    failed: AtomicU64,
+    dup_files: AtomicU64,
+    dup_bytes: AtomicU64,
+    purged: AtomicU64,
+    kept: AtomicU64,
+}
+
+/// Um arquivo na fila, com o que já se decidiu sobre ele.
+#[derive(Clone, Debug)]
+struct Item {
+    file: Entry,
+    /// Move no mesmo volume, sem copiar os dados.
+    rename: bool,
+    dedup: bool,
+    placement: Placement,
+    /// Este item é o primeiro com este conteúdo, e outros podem estar esperando por ele.
+    lead: Option<Key>,
+    tries: u32,
+}
+/// Como o arquivo pronto recebe o nome definitivo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Placement {
+    New,
+    Replace,
+    /// Ganha um número: "nome (2).ext".
+    Numbered,
+}
+
+/// Conteúdo já visto nesta operação.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Key {
+    size: u64,
+    /// Hash do conteúdo inteiro ou só da amostra.
+    full: bool,
+    hash: u128,
+    class: u32,
+}
+enum Known {
+    /// O primeiro ainda está sendo copiado. Os iguais esperam aqui e voltam para a fila depois.
+    Copying(Vec<Item>),
+    Ready(Copied),
+}
+/// Um arquivo já concluído no destino, ao qual os iguais podem ser vinculados.
+#[derive(Clone)]
+struct Copied {
+    path: PathBuf,
+    /// Hash do conteúdo inteiro.
+    hash: u128,
+    size: u64,
+    attrs: Attrs,
+}
+enum Claim {
+    First,
+    Wait,
+    Twin(Copied),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    /// Só ler, para saber se é repetido.
+    Hash,
+    Copy,
+    Verify,
+}
+/// Uma fase de um arquivo grande, dividida em blocos que várias threads processam juntas.
+struct Big {
+    item: Item,
+    stage: Stage,
+    src: File,
+    /// Só nas fases de cópia e conferência.
+    out: Option<Output>,
+    chunks: u64,
+    /// Hash de cada bloco. Na conferência, `expected` guarda os da cópia.
+    hashes: Mutex<Vec<u128>>,
+    expected: Vec<u128>,
+    /// Bytes já somados aos contadores, para desfazer se o arquivo falhar.
+    copied: AtomicU64,
+    checked: AtomicU64,
+    order: Mutex<Order>,
+    turn: Condvar,
+}
+struct Output {
+    tmp: PathBuf,
+    file: File,
+}
+struct Order {
+    /// Próximo bloco a gravar.
+    next: u64,
+    failure: Option<Failure>,
+}
+struct Active {
+    big: Arc<Big>,
+    next: u64,
+    inflight: usize,
+}
+enum Task {
+    Small(Item),
+    Open(Item),
+    Chunk(Arc<Big>, u64),
+}
+
+struct State {
+    small: VecDeque<Item>,
+    big: VecDeque<Item>,
+    active: Vec<Active>,
+    /// Arquivos grandes sendo abertos ou mudando de fase.
+    opening: usize,
+    known: HashMap<Key, Known>,
+    failed_roots: HashSet<usize>,
+    issues: Vec<Issue>,
+    workers: Vec<JoinHandle<()>>,
+    /// Threads com trabalho agora, e quantas delas em arquivos grandes.
+    busy: usize,
+    busy_big: usize,
+    target: usize,
+    cap: usize,
+    stop: bool,
+    paused: bool,
+    notice: Option<String>,
+    speed: f64,
+    seconds: f64,
+}
+
+struct Inner {
+    options: Options,
+    shape: Shape,
+    excluded: u64,
+    state: Mutex<State>,
+    /// Acorda as threads de cópia.
+    wake: Condvar,
+    /// Acorda quem espera o fim.
+    done: Condvar,
+    n: Counters,
+    buffers: AtomicU64,
+    cancelled: AtomicBool,
+    finished: AtomicBool,
+    /// O destino aceita hardlinks? Desligado na primeira recusa.
+    links: AtomicBool,
+}
+
+type Outcome<T = ()> = Result<T, Failure>;
+
+impl Inner {
+    fn new(plan: &Plan) -> Inner {
+        let state = State {
+            small: VecDeque::new(),
+            big: VecDeque::new(),
+            active: Vec::new(),
+            opening: 0,
+            known: HashMap::new(),
+            failed_roots: HashSet::new(),
+            issues: plan.issues.clone(),
+            workers: Vec::new(),
+            busy: 0,
+            busy_big: 0,
+            target: 1,
+            cap: 1,
+            stop: false,
+            paused: false,
+            notice: None,
+            speed: 0.0,
+            seconds: 0.0,
+        };
+        let n = Counters::default();
+        n.failed.store(plan.failed, Relaxed);
+        n.files.store(plan.files.len() as u64, Relaxed);
+        n.total.store(plan.files.iter().map(|f| f.size).sum(), Relaxed);
+        Inner {
+            options: plan.options.clone(),
+            shape: Shape::new(&plan.src_disk, &plan.dst_disk),
+            excluded: plan.excluded,
+            state: Mutex::new(state),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+            n,
+            buffers: AtomicU64::new(0),
+            cancelled: AtomicBool::new(plan.cancelled),
+            finished: AtomicBool::new(false),
+            links: AtomicBool::new(true),
+        }
+    }
+    /// Um pânico em outra thread cancela a operação (ver `worker`), então o estado continua útil.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+    fn cancel(&self) {
+        let _s = self.lock(); // evita que o aviso caia entre a checagem e a espera de outra thread
+        self.cancelled.store(true, Relaxed);
+        self.wake.notify_all();
+        self.done.notify_all();
+    }
+    fn issue(&self, path: &Path, msg: impl Into<String>, kind: Kind) {
+        self.lock().issues.push(Issue { path: path.into(), msg: msg.into(), kind });
+    }
+
+    // ------------------------------------------------------------ roteiro
+
+    fn run(self: Arc<Self>, mut plan: Plan) {
+        if !self.is_cancelled() {
+            self.prepare(&mut plan);
+        }
+        if !self.is_cancelled() {
+            self.copy_all(&plan);
+        }
+        if !self.is_cancelled() && self.options.move_files {
+            self.purge(&plan.packages, &plan.roots);
+        }
+        self.finish_dirs(&mut plan.dirs);
+        self.lock().speed = 0.0;
+        self.finished.store(true, Relaxed);
+    }
+
+    /// Última etapa antes de copiar. Até aqui nada foi gravado no destino.
+    fn prepare(&self, plan: &mut Plan) {
+        let unread = plan.roots.iter().enumerate().filter(|(_, r)| r.failed).map(|(i, _)| i);
+        self.lock().failed_roots.extend(unread);
+        if (!plan.files.is_empty() || !plan.dirs.is_empty())
+            && let Err(e) = make_dirs(&self.options.dest)
+        {
+            let msg = Failure::io("Não foi possível abrir o destino")(e).message();
+            self.issue(&self.options.dest, msg, Kind::Error);
+            self.n.failed.fetch_add(plan.files.len().max(1) as u64, Relaxed);
+            self.lock().failed_roots.extend(0..plan.roots.len());
+            plan.files.clear();
+            plan.dirs.clear();
+            return;
+        }
+        // Mover no mesmo volume, com a pasta inteira indo junto: basta renomear a raiz.
+        let moved: Vec<bool> = plan
+            .roots
+            .iter()
+            .map(|r| r.whole && !self.is_cancelled() && platform::rename_new(&r.src, &r.dst).is_ok())
+            .collect();
+        plan.dirs.retain(|d| !moved[d.root]);
+        plan.files.retain(|f| {
+            if moved[f.root] {
+                self.count_done(f.size, 0, 0);
+            }
+            !moved[f.root]
+        });
+        // O que a leitura avisou que não seria copiado foi junto com a pasta.
+        let gone: Vec<&Path> =
+            plan.roots.iter().zip(&moved).filter(|x| *x.1).map(|x| x.0.src.as_path()).collect();
+        self.lock().issues.retain(|i| i.kind != Kind::Warning || !gone.iter().any(|g| i.path.starts_with(g)));
+
+        // Pais antes dos filhos.
+        plan.dirs.sort_by_key(|d| d.dst.components().count());
+        for d in plan.dirs.iter_mut().filter(|d| d.create) {
+            if self.is_cancelled() {
+                return;
+            }
+            match platform::create_dir(&d.dst) {
+                Ok(()) => {}
+                // Alguém criou a pasta depois da leitura. Não é nossa, então as datas ficam.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && is_real_dir(&d.dst) => d.create = false,
+                Err(e) => {
+                    d.create = false;
+                    self.n.failed.fetch_add(1, Relaxed);
+                    self.lock().failed_roots.insert(d.root);
+                    let msg = Failure::io("Não foi possível criar a pasta")(e).message();
+                    self.issue(&d.dst, msg, Kind::Error);
+                }
+            }
+        }
+    }
+
+    /// Copia os arquivos e só volta quando todos tiverem um resultado ou a operação for cancelada.
+    fn copy_all(self: &Arc<Self>, plan: &Plan) {
+        let limit = |buffers| match self.options.threads {
+            Some(n) => n.clamp(1, tuner::MAX_THREADS),
+            None => {
+                tuner::limit(self.options.profile, &plan.src_disk, &plan.dst_disk, self.shape.chunk, buffers)
+            }
+        };
+        {
+            let mut s = self.lock();
+            for f in &plan.files {
+                let rename = plan.renames(f.root);
+                let dedup = self.options.dedup != Dedup::Off && !rename && !f.link && f.size >= DEDUP_MIN;
+                let item =
+                    Item { file: f.clone(), rename, dedup, placement: Placement::New, lead: None, tries: 0 };
+                self.enqueue(&mut s, item);
+            }
+            s.cap = limit(0);
+            s.target = if self.options.threads.is_some() { s.cap } else { tuner::initial(s.cap) };
+            self.spawn_workers(&mut s);
+        }
+        self.supervise(limit);
+        let workers = {
+            let mut s = self.lock();
+            s.stop = true;
+            self.wake.notify_all();
+            std::mem::take(&mut s.workers)
+        };
+        for w in workers {
+            let _ = w.join();
+        }
+        // Sobrou arquivo pela metade (cancelamento): apaga o temporário.
+        let left = std::mem::take(&mut self.lock().active);
+        for a in left {
+            if let Ok(Big { out: Some(o), .. }) = Arc::try_unwrap(a.big) {
+                drop(o.file);
+                let _ = platform::remove_file(&o.tmp);
+            }
+        }
+    }
+    fn spawn_workers(self: &Arc<Self>, s: &mut State) {
+        while s.workers.len() < s.target {
+            let (id, me) = (s.workers.len(), self.clone());
+            match std::thread::Builder::new().spawn(move || me.worker(id)) {
+                Ok(h) => s.workers.push(h),
+                // O sistema recusou mais threads: segue com as que há.
+                Err(_) if id > 0 => {
+                    s.target = id;
+                    s.cap = id;
+                }
+                Err(e) => panic!("não foi possível criar nenhuma thread de cópia: {e}"),
+            }
+        }
+    }
+    /// Mede a velocidade e ajusta o número de threads até a cópia terminar.
+    fn supervise(self: &Arc<Self>, limit: impl Fn(u64) -> usize) {
+        let _awake = platform::KeepAwake::new();
+        let mut tuner = Tuner::new();
+        let mut last = Instant::now();
+        let work = || self.n.copied.load(Relaxed) + self.n.checked.load(Relaxed);
+        let (mut bytes, mut files) = (work(), self.n.done.load(Relaxed));
+        let mut s = self.lock();
+        while !s.stop && !self.is_cancelled() {
+            s = self.done.wait_timeout(s, Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner()).0;
+            let dt = last.elapsed().as_secs_f64();
+            let ending = s.stop || self.is_cancelled();
+            if dt < 0.1 && !ending {
+                continue;
+            }
+            last = Instant::now();
+            let (b, f) = (work(), self.n.done.load(Relaxed));
+            // Uma falha desconta o que o arquivo tinha somado, então a diferença pode ser negativa.
+            let bps = b.saturating_sub(bytes) as f64 / dt.max(0.001);
+            let fps = f.saturating_sub(files) as f64 / dt.max(0.001);
+            (bytes, files) = (b, f);
+            if s.paused {
+                s.speed = 0.0;
+                continue;
+            }
+            s.seconds += dt;
+            s.speed = if s.speed == 0.0 { bps } else { s.speed * 0.75 + bps * 0.25 };
+            if self.options.threads.is_none() && !ending {
+                s.cap = limit(self.buffers.load(Relaxed));
+                s.target = tuner.tick(s.target, s.cap, self.options.profile, bps, fps);
+                self.spawn_workers(&mut s);
+                self.wake.notify_all();
+            }
+        }
+    }
+
+    /// Exclui da origem os pacotes que ficaram de fora. Só no fim, e só dos itens sem nenhuma falha.
+    fn purge(&self, found: &[PackageDir], roots: &[Root]) {
+        if !self.options.purge {
+            self.n.kept.store(found.len() as u64, Relaxed);
+            return;
+        }
+        let failed = self.lock().failed_roots.clone();
+        let removed = AtomicU64::new(0);
+        for p in found {
+            if self.is_cancelled() {
+                return;
+            }
+            let (msg, kind) = if failed.contains(&p.root) || !p.path.starts_with(&roots[p.root].src) {
+                ("Mantida na origem porque houve falha ao mover esta pasta", Kind::Warning)
+            } else if packages::remove(&p.path, &self.cancelled, &removed) {
+                ("Excluída da origem", Kind::Excluded)
+            } else {
+                ("Não foi possível excluir tudo. Algum arquivo está em uso ou sem permissão", Kind::Warning)
+            };
+            let n = if kind == Kind::Excluded { &self.n.purged } else { &self.n.kept };
+            n.fetch_add(1, Relaxed);
+            self.issue(&p.path, msg, kind);
+        }
+    }
+
+    /// Acerta datas e permissões das pastas criadas e, ao mover, remove da origem as vazias.
+    fn finish_dirs(&self, dirs: &mut [Dir]) {
+        // De dentro para fora, para que mexer no filho não altere a data do pai.
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.dst.components().count()));
+        for d in dirs {
+            if let (true, Some(a)) = (d.create, &d.attrs) {
+                a.apply_dir(&d.dst);
+            }
+            if self.options.move_files && !self.is_cancelled() {
+                let _ = platform::remove_dir(&d.src); // falha se não estiver vazia, e é o que se quer
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ filas
+
+    fn enqueue(&self, s: &mut State, item: Item) {
+        let whole = item.rename || item.file.link || item.file.size <= self.shape.small_max;
+        if whole {
+            s.small.push_back(item)
+        } else {
+            s.big.push_back(item)
+        }
+        self.wake.notify_one();
+    }
+
+    /// Próximo trabalho desta thread. `None` = pode encerrar. É aqui que se percebe que tudo acabou.
+    fn take(&self, id: usize, buffer: &mut Option<Buffer>) -> Option<Task> {
+        let mut s = self.lock();
+        loop {
+            if s.stop || self.is_cancelled() {
+                self.done.notify_all();
+                return None;
+            }
+            if s.busy == 0 && s.small.is_empty() && s.big.is_empty() && s.active.is_empty() {
+                s.stop = true;
+                self.wake.notify_all();
+                self.done.notify_all();
+                return None;
+            }
+            if id < s.target && !s.paused {
+                let task = self.pick(&mut s);
+                if task.is_some() {
+                    s.busy += 1;
+                    return task;
+                }
+            }
+            if id >= s.target && buffer.take().is_some() {
+                self.buffers.fetch_sub(self.shape.chunk as u64, Relaxed);
+            }
+            s = self.wake.wait_timeout(s, Duration::from_millis(60)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+    fn pick(&self, s: &mut State) -> Option<Task> {
+        // Metade das threads fica nos arquivos grandes enquanto houver pequenos.
+        let half = (s.target / 2).max(1);
+        if s.small.is_empty() || s.busy_big < half {
+            let depth = self.shape.depth;
+            if let Some(a) = s.active.iter_mut().find(|a| a.next < a.big.chunks && a.inflight < depth) {
+                a.next += 1;
+                a.inflight += 1;
+                s.busy_big += 1;
+                return Some(Task::Chunk(a.big.clone(), a.next - 1));
+            }
+            if s.active.len() + s.opening < self.shape.big_max.min(half)
+                && let Some(item) = s.big.pop_front()
+            {
+                s.opening += 1;
+                s.busy_big += 1;
+                return Some(Task::Open(item));
+            }
+        }
+        s.small.pop_front().map(Task::Small)
+    }
+
+    fn worker(self: Arc<Self>, id: usize) {
+        platform::lower_priority(self.options.profile);
+        let mut buffer = None;
+        while let Some(task) = self.take(id, &mut buffer) {
+            if buffer.is_none() {
+                buffer = Buffer::new(self.shape.chunk);
+                if buffer.is_some() {
+                    self.buffers.fetch_add(self.shape.chunk as u64, Relaxed);
+                }
+            }
+            let big = !matches!(task, Task::Small(_));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &mut buffer {
+                Some(b) => self.perform(task, b),
+                None => self.give_back(task),
+            }));
+            if result.is_err() {
+                // Um defeito do programa não pode deixar a operação esperando para sempre, nem
+                // seguir adiante e apagar origens.
+                self.n.failed.fetch_add(1, Relaxed);
+                self.issue(&self.options.dest, "Erro interno. A operação foi cancelada", Kind::Error);
+                self.cancel();
+            }
+            let mut s = self.lock();
+            s.busy -= 1;
+            s.busy_big -= usize::from(big);
+            drop(s);
+            self.wake.notify_one();
+        }
+        if buffer.is_some() {
+            self.buffers.fetch_sub(self.shape.chunk as u64, Relaxed);
+        }
+    }
+    fn perform(&self, task: Task, buf: &mut Buffer) {
+        match task {
+            Task::Small(item) => self.do_small(item, buf),
+            Task::Open(item) => {
+                self.open_big(item, buf);
+                self.lock().opening -= 1;
+            }
+            Task::Chunk(big, i) => self.do_chunk(&big, i, buf),
+        }
+    }
+    /// Sem memória para o buffer: devolve o trabalho e usa menos threads.
+    fn give_back(&self, task: Task) {
+        {
+            let mut s = self.lock();
+            s.target = (s.target / 2).max(1);
+            match task {
+                Task::Small(i) => s.small.push_front(i),
+                Task::Open(i) => {
+                    s.opening -= 1;
+                    s.big.push_front(i);
+                }
+                Task::Chunk(big, i) => {
+                    drop(s);
+                    let e = io::Error::from(ErrorKind::OutOfMemory);
+                    self.end_chunk(&big, i, Err(Failure::io("Falta de memória")(e)));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // ------------------------------------------------------------ resultado de cada arquivo
+
+    /// Soma um arquivo pronto. `copied` e `checked` são os bytes dele que já tinham sido somados.
+    fn count_done(&self, size: u64, copied: u64, checked: u64) {
+        self.n.copied.fetch_add(size - copied, Relaxed);
+        if self.options.verify {
+            self.n.checked.fetch_add(size - checked, Relaxed);
+        }
+        self.n.done.fetch_add(1, Relaxed);
+    }
+
+    /// Conclui um arquivo. É o único lugar que apaga a origem ao mover entre discos.
+    fn done(&self, item: Item, dst: &Path, hash: u128, copied: u64, checked: u64) {
+        let f = &item.file;
+        if self.options.move_files && !item.rename {
+            // Última checagem: se a origem mudou depois de conferida, a versão nova só existe nela.
+            let same = f.src.symlink_metadata().is_ok_and(|m| f.link || unchanged(&m, f));
+            let removed =
+                if same { platform::remove_file(&f.src) } else { Err(ErrorKind::ResourceBusy.into()) };
+            if let Err(e) = removed {
+                let why = if same { crate::error::describe(&e) } else { "ela mudou durante a cópia".into() };
+                self.lock().failed_roots.insert(f.root);
+                self.issue(&f.src, format!("Copiado, mas a origem não foi apagada: {why}"), Kind::Warning);
+            }
+        }
+        self.count_done(f.size, copied, checked);
+        if let Some(key) = item.lead {
+            let ready = Copied { path: dst.into(), hash, size: f.size, attrs: f.attrs };
+            let mut s = self.lock();
+            if let Some(Known::Copying(waiting)) = s.known.insert(key, Known::Ready(ready)) {
+                waiting.into_iter().for_each(|i| self.enqueue(&mut s, i));
+            }
+        }
+    }
+    /// O item era o primeiro de um conteúdo e não ficou pronto: o próximo da espera assume.
+    fn release_lead(&self, s: &mut State, item: &mut Item) {
+        if let Some(key) = item.lead.take()
+            && let Some(Known::Copying(waiting)) = s.known.remove(&key)
+        {
+            waiting.into_iter().for_each(|i| self.enqueue(s, i));
+        }
+    }
+    fn skip(&self, mut item: Item) {
+        self.n.skipped.fetch_add(1, Relaxed);
+        self.n.total.fetch_sub(item.file.size, Relaxed);
+        let mut s = self.lock();
+        self.release_lead(&mut s, &mut item);
+    }
+    /// Trata uma falha: pausa se o disco encheu ou sumiu, tenta de novo se fizer sentido, ou registra.
+    fn fail(&self, mut item: Item, f: Failure) {
+        if self.is_cancelled() {
+            return;
+        }
+        if f.already_exists() {
+            // O destino apareceu depois da leitura inicial: vira um conflito como os outros.
+            item.file.exists = true;
+            let mut s = self.lock();
+            return self.enqueue(&mut s, item);
+        }
+        let reaction = f.reaction();
+        let notice = match reaction {
+            Reaction::Full => Some("O destino está cheio. Libere espaço para continuar."),
+            Reaction::Gone => Some("O disco ou a rede parou de responder. Reconecte para continuar."),
+            _ => None,
+        };
+        let mut s = self.lock();
+        if let Some(n) = notice {
+            s.paused = true;
+            s.notice.get_or_insert_with(|| n.into());
+            return self.enqueue(&mut s, item);
+        }
+        if reaction == Reaction::Retry && item.tries < 2 {
+            item.tries += 1;
+            return self.enqueue(&mut s, item);
+        }
+        self.n.failed.fetch_add(1, Relaxed);
+        self.n.total.fetch_sub(item.file.size, Relaxed);
+        s.failed_roots.insert(item.file.root);
+        s.issues.push(Issue { path: item.file.src.clone(), msg: f.message(), kind: Kind::Error });
+        self.release_lead(&mut s, &mut item);
+    }
+
+    /// Decide sobre um destino que já existe. `None` = o arquivo foi pulado.
+    fn settle(&self, mut item: Item) -> Option<Item> {
+        if !item.file.exists {
+            return Some(item);
+        }
+        item.placement = match item.file.dst.symlink_metadata() {
+            Err(_) => Placement::New, // sumiu nesse meio-tempo
+            Ok(m) if m.is_dir() => Placement::Numbered,
+            Ok(m) => {
+                let f = &item.file;
+                let (a, b) = (f.attrs.modified, m.modified().unwrap_or(std::time::UNIX_EPOCH));
+                let apart = a.duration_since(b).unwrap_or_else(|e| e.duration());
+                let same = if f.link {
+                    m.is_symlink() && fs::read_link(&f.src).ok() == fs::read_link(&f.dst).ok()
+                } else {
+                    m.is_file() && m.len() == f.size && apart <= TOLERANCE
+                };
+                let keep = match self.options.policy {
+                    Policy::Skip => true,
+                    Policy::Different => same,
+                    Policy::Newer => a <= b + TOLERANCE,
+                    Policy::Overwrite | Policy::KeepBoth => false,
+                };
+                if keep {
+                    self.skip(item);
+                    return None;
+                }
+                if self.options.policy == Policy::KeepBoth { Placement::Numbered } else { Placement::Replace }
+            }
+        };
+        Some(item)
+    }
+
+    // ------------------------------------------------------------ repetidos
+
+    /// Registra um conteúdo. Se outro item com ele estiver em andamento, `item` fica na espera.
+    fn claim(&self, item: &mut Option<Item>, key: Key) -> Claim {
+        let mut s = self.lock();
+        match s.known.get_mut(&key) {
+            None => {
+                s.known.insert(key, Known::Copying(Vec::new()));
+                if let Some(i) = item {
+                    i.lead = Some(key);
+                }
+                Claim::First
+            }
+            Some(Known::Copying(waiting)) => {
+                waiting.extend(item.take());
+                Claim::Wait
+            }
+            Some(Known::Ready(c)) => Claim::Twin(c.clone()),
+        }
+    }
+    /// Resolve um repetido, criando o vínculo ou pulando. Devolve o item se for para copiar normalmente.
+    fn link_to(&self, item: Item, twin: &Copied) -> Option<Item> {
+        let f = &item.file;
+        let report = |msg: &str| {
+            self.issue(&f.src, format!("{msg} {}", twin.path.display()), Kind::Duplicate);
+            self.n.dup_files.fetch_add(1, Relaxed);
+            self.n.dup_bytes.fetch_add(f.size, Relaxed);
+        };
+        // Alguém pode ter mexido no arquivo já copiado.
+        let intact = twin.path.symlink_metadata().is_ok_and(|m| {
+            m.is_file() && m.len() == twin.size && m.modified().is_ok_and(|t| t == twin.attrs.modified)
+        });
+        if !intact {
+            return Some(item);
+        }
+        if self.options.dedup == Dedup::Skip {
+            report("Repetido, não copiado. Igual a");
+            self.skip(item);
+            return None;
+        }
+        if !self.links.load(Relaxed) {
+            return Some(item);
+        }
+        let tmp = paths::temp(&f.dst);
+        if let Err(e) = fs::hard_link(&twin.path, &tmp) {
+            let passing = matches!(e.kind(), ErrorKind::TooManyLinks | ErrorKind::NotFound);
+            if !passing && self.links.swap(false, Relaxed) {
+                let msg = "Este destino não aceita vínculos; os repetidos foram copiados normalmente";
+                self.issue(&self.options.dest, msg, Kind::Warning);
+            }
+            return Some(item);
+        }
+        let dst = commit(&tmp, &item);
+        // Se o destino já era este mesmo arquivo, o rename do Unix não faz nada e deixa o temporário.
+        let _ = platform::remove_file_if_exists(&tmp);
+        match dst {
+            Ok(dst) => {
+                report("Repetido, vinculado a");
+                self.done(item, &dst, twin.hash, 0, 0);
+                None
+            }
+            Err(_) => Some(item),
+        }
+    }
+
+    // ------------------------------------------------------------ arquivos pequenos
+
+    fn do_small(&self, item: Item, buf: &mut Buffer) {
+        let Some(item) = self.settle(item) else { return };
+        if item.rename {
+            return self.do_rename(item);
+        }
+        if item.file.link {
+            return self.do_link(item);
+        }
+        self.copy_small(item, buf);
+    }
+    fn do_rename(&self, mut item: Item) {
+        match commit(&item.file.src, &item) {
+            Ok(dst) => self.done(item, &dst, 0, 0, 0),
+            Err(Failure { cause: Cause::Io(e), .. }) if e.kind() == ErrorKind::CrossesDevices => {
+                item.rename = false;
+                let mut s = self.lock();
+                self.enqueue(&mut s, item);
+            }
+            Err(f) => self.fail(item, f),
+        }
+    }
+    /// Recria um link simbólico com o mesmo alvo.
+    fn do_link(&self, item: Item) {
+        let tmp = paths::temp(&item.file.dst);
+        let result = fs::read_link(&item.file.src)
+            .and_then(|target| platform::symlink(&target, &tmp))
+            .map_err(Failure::io("Não foi possível copiar o link"))
+            .and_then(|()| commit(&tmp, &item));
+        match result {
+            Ok(dst) => self.done(item, &dst, 0, 0, 0),
+            Err(f) => {
+                let _ = platform::remove_file_if_exists(&tmp);
+                self.fail(item, f);
+            }
+        }
+    }
+
+    /// Abre a origem e atualiza tamanho e datas com o que está de fato no arquivo.
+    fn open_source(&self, f: &mut Entry) -> Outcome<File> {
+        let file = platform::open_read(&f.src).map_err(Failure::io("Não foi possível abrir"))?;
+        let m = file.metadata().map_err(Failure::io("Não foi possível ler"))?;
+        if !m.is_file() {
+            return Err(Failure::new("Não foi possível ler", Cause::Changed));
+        }
+        self.n.total.fetch_add(m.len(), Relaxed);
+        self.n.total.fetch_sub(f.size, Relaxed);
+        f.size = m.len();
+        f.attrs = Attrs::of(&m);
+        Ok(file)
+    }
+
+    /// Ordem: ler, procurar repetido, gravar, conferir, dar o nome definitivo, concluir.
+    fn copy_small(&self, mut item: Item, buf: &mut Buffer) {
+        let src = match self.open_source(&mut item.file) {
+            Ok(f) => f,
+            Err(e) => return self.fail(item, e),
+        };
+        let size = item.file.size;
+        if size > self.shape.small_max {
+            let mut s = self.lock(); // cresceu desde a leitura inicial
+            return self.enqueue(&mut s, item);
+        }
+        let len = size as usize;
+        match read_full(&src, &mut buf[..len], 0) {
+            Ok(n) if n == len => {}
+            Ok(_) => return self.fail(item, Failure::new("Leitura incompleta", Cause::Changed)),
+            Err(e) => return self.fail(item, Failure::io("Erro de leitura")(e)),
+        }
+        // Sai quase de graça: os dados já estão na memória.
+        let hash = if self.options.verify || item.dedup { xxh3_128(&buf[..len]) } else { 0 };
+        if item.dedup && item.lead.is_none() {
+            let key = Key { size, full: true, hash, class: item.file.attrs.link_class() };
+            let mut slot = Some(item);
+            let twin = match self.claim(&mut slot, key) {
+                Claim::Twin(t) => Some(t),
+                _ => None,
+            };
+            let Some(i) = slot else { return };
+            item = i;
+            if let Some(t) = twin {
+                match self.link_to(item, &t) {
+                    Some(i) => item = Item { dedup: false, ..i },
+                    None => return,
+                }
+            }
+        }
+        // Nome definitivo já na criação quando ele está livre; senão, um temporário ao lado.
+        let direct = item.placement == Placement::New;
+        let out = if direct { item.file.dst.clone() } else { paths::temp(&item.file.dst) };
+        let file = match platform::create_new(&out) {
+            Ok(f) => f,
+            Err(e) => return self.fail(item, Failure::io("Não foi possível criar no destino")(e)),
+        };
+        let written = self.write_small(&item.file, &src, file, &out, buf, hash);
+        let result = written.and_then(|()| if direct { Ok(out.clone()) } else { commit(&out, &item) });
+        match result {
+            Ok(dst) => self.done(item, &dst, hash, 0, 0),
+            Err(f) => {
+                let _ = platform::remove_file_if_exists(&out);
+                self.fail(item, f);
+            }
+        }
+    }
+    fn write_small(
+        &self,
+        f: &Entry,
+        src: &File,
+        file: File,
+        out: &Path,
+        buf: &mut Buffer,
+        hash: u128,
+    ) -> Outcome {
+        let len = f.size as usize;
+        write_full(&file, &buf[..len], 0).map_err(Failure::io("Erro de gravação"))?;
+        self.finish_output(f, src, file, out)?;
+        if self.options.verify {
+            let check = Failure::io("Conferência");
+            // Sem cache, o tamanho pedido precisa ser múltiplo do setor.
+            let want = len.next_multiple_of(PAGE).min(buf.len());
+            let n =
+                platform::open_verify(out).and_then(|v| read_full(&v, &mut buf[..want], 0)).map_err(check)?;
+            if n != len || xxh3_128(&buf[..len]) != hash {
+                return Err(Failure::new("Conferência", Cause::Mismatch));
+            }
+        }
+        still_same(src, f)?;
+        f.attrs.apply_mode(out);
+        Ok(())
+    }
+    /// Fluxos extras, datas e, se for conferir, gravação efetiva no disco.
+    fn finish_output(&self, f: &Entry, src: &File, file: File, out: &Path) -> Outcome {
+        if !platform::copy_streams(src, &f.src, out) {
+            self.issue(&f.src, "Dados extras do NTFS não puderam ser copiados", Kind::Warning);
+        }
+        f.attrs.apply_times(&file).map_err(Failure::io("Não foi possível acertar a data"))?;
+        if self.options.verify {
+            platform::flush_for_verify(&file).map_err(Failure::io("Erro de gravação"))?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ arquivos grandes
+
+    /// Abre um arquivo grande e escolhe a primeira fase: copiar ou, se parecer repetido, só ler.
+    fn open_big(&self, item: Item, buf: &mut Buffer) {
+        let Some(mut item) = self.settle(item) else { return };
+        let src = match self.open_source(&mut item.file) {
+            Ok(f) => f,
+            Err(e) => return self.fail(item, e),
+        };
+        let size = item.file.size;
+        if size <= self.shape.small_max {
+            let mut s = self.lock(); // encolheu desde a leitura inicial
+            return self.enqueue(&mut s, item);
+        }
+        if item.dedup && item.lead.is_none() {
+            // Só lê o arquivo inteiro se a amostra bater com outro do mesmo tamanho.
+            let sample = &mut buf[..2 * PROBE];
+            let (a, b) = sample.split_at_mut(PROBE);
+            let read = read_full(&src, a, 0).and_then(|_| read_full(&src, b, size - PROBE as u64));
+            if let Err(e) = read {
+                return self.fail(item, Failure::io("Erro de leitura")(e));
+            }
+            let key = Key { size, full: false, hash: xxh3_128(sample), class: item.file.attrs.link_class() };
+            let mut slot = Some(item);
+            let twin = matches!(self.claim(&mut slot, key), Claim::Twin(_));
+            let Some(i) = slot else { return };
+            if twin {
+                return self.activate(self.stage(i, Stage::Hash, src, None, Vec::new()));
+            }
+            item = i;
+        }
+        self.begin_copy(item, src);
+    }
+    fn stage(&self, item: Item, stage: Stage, src: File, out: Option<Output>, expected: Vec<u128>) -> Big {
+        let chunks = item.file.size.div_ceil(self.shape.chunk as u64);
+        Big {
+            item,
+            stage,
+            src,
+            out,
+            chunks,
+            hashes: Mutex::new(vec![0; chunks as usize]),
+            expected,
+            copied: AtomicU64::new(0),
+            checked: AtomicU64::new(0),
+            order: Mutex::new(Order { next: 0, failure: None }),
+            turn: Condvar::new(),
+        }
+    }
+    fn activate(&self, big: Big) {
+        self.lock().active.push(Active { big: Arc::new(big), next: 0, inflight: 0 });
+        self.wake.notify_all();
+    }
+    fn begin_copy(&self, item: Item, src: File) {
+        let tmp = paths::temp(&item.file.dst);
+        let file = match platform::create_new(&tmp) {
+            Ok(f) => f,
+            Err(e) => return self.fail(item, Failure::io("Não foi possível criar no destino")(e)),
+        };
+        if let Err(e) = platform::reserve(&file, item.file.size) {
+            drop(file);
+            let _ = platform::remove_file(&tmp);
+            return self.fail(item, Failure::io("Não foi possível reservar espaço")(e));
+        }
+        self.activate(self.stage(item, Stage::Copy, src, Some(Output { tmp, file }), Vec::new()));
+    }
+
+    fn do_chunk(&self, b: &Arc<Big>, i: u64, buf: &mut Buffer) {
+        let result = self.run_chunk(b, i, buf);
+        self.end_chunk(b, i, result);
+    }
+    /// Lê em paralelo com as outras threads. Na cópia, espera a vez para gravar.
+    fn run_chunk(&self, b: &Big, i: u64, buf: &mut Buffer) -> Outcome {
+        let order = || b.order.lock().unwrap_or_else(|e| e.into_inner());
+        if order().failure.is_some() {
+            return Ok(()); // o arquivo já falhou; este bloco não importa mais
+        }
+        if self.is_cancelled() {
+            // Tem que contar como falha: pular um bloco em silêncio deixaria os outros esperando a
+            // vez para sempre.
+            return Err(Failure::new("Cancelado", Cause::Changed));
+        }
+        let chunk = self.shape.chunk as u64;
+        let offset = i * chunk;
+        let len = chunk.min(b.item.file.size - offset) as usize;
+        let verifying = b.stage == Stage::Verify;
+        let (what, short) =
+            if verifying { ("Conferência", Cause::Mismatch) } else { ("Erro de leitura", Cause::Changed) };
+        let n = if verifying {
+            let tmp = &b.out.as_ref().expect("a conferência sempre tem saída").tmp;
+            let want = len.next_multiple_of(PAGE).min(buf.len());
+            platform::open_verify(tmp).and_then(|v| read_full(&v, &mut buf[..want], offset))
+        } else {
+            let own = platform::reopen(&b.src);
+            read_full(own.as_ref().unwrap_or(&b.src), &mut buf[..len], offset)
+        };
+        if n.map_err(Failure::io(what))? < len {
+            return Err(Failure::new(what, short));
+        }
+        let data = &buf[..len];
+        if self.options.verify || self.options.dedup != Dedup::Off {
+            let hash = xxh3_128(data);
+            if verifying && hash != b.expected[i as usize] {
+                return Err(Failure::new(what, Cause::Mismatch));
+            }
+            b.hashes.lock().unwrap_or_else(|e| e.into_inner())[i as usize] = hash;
+        }
+        if b.stage == Stage::Copy {
+            let mut o = order();
+            while o.next != i && o.failure.is_none() {
+                o = b.turn.wait(o).unwrap_or_else(|e| e.into_inner());
+            }
+            if o.failure.is_some() {
+                return Ok(());
+            }
+            drop(o); // só a thread da vez chega aqui, então não precisa segurar a trava
+            let out = &b.out.as_ref().expect("a cópia sempre tem saída").file;
+            write_full(out, data, offset).map_err(Failure::io("Erro de gravação"))?;
+        }
+        let (all, own) = match b.stage {
+            Stage::Copy => (&self.n.copied, &b.copied),
+            Stage::Verify => (&self.n.checked, &b.checked),
+            Stage::Hash => return Ok(()),
+        };
+        all.fetch_add(len as u64, Relaxed);
+        own.fetch_add(len as u64, Relaxed);
+        Ok(())
+    }
+    /// Passa a vez. A última thread de cada fase chama `finish_stage`.
+    fn end_chunk(&self, b: &Arc<Big>, i: u64, result: Outcome) {
+        let failed = {
+            let mut o = b.order.lock().unwrap_or_else(|e| e.into_inner());
+            match result {
+                Ok(()) if b.stage == Stage::Copy && o.failure.is_none() => o.next = i + 1,
+                Ok(()) => {}
+                Err(f) => {
+                    o.failure.get_or_insert(f);
+                }
+            }
+            o.failure.is_some()
+        };
+        b.turn.notify_all();
+        let last = {
+            let mut s = self.lock();
+            let at = s.active.iter().position(|a| Arc::ptr_eq(&a.big, b)).expect("arquivo fora da lista");
+            let a = &mut s.active[at];
+            a.inflight -= 1;
+            if failed {
+                a.next = b.chunks; // não entrega mais blocos
+            }
+            let last = a.inflight == 0 && a.next == b.chunks && !self.is_cancelled();
+            if last {
+                s.active.remove(at);
+                s.opening += 1; // continua ocupando a vaga enquanto muda de fase
+            }
+            last
+        };
+        if last {
+            self.finish_stage(b);
+            self.lock().opening -= 1;
+        } else {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Passa para a fase seguinte (Hash, Copy, Verify) ou conclui o arquivo.
+    fn finish_stage(&self, b: &Big) {
+        let failure = b.order.lock().unwrap_or_else(|e| e.into_inner()).failure.take();
+        let result = match failure {
+            Some(f) => Err(f),
+            None => self.advance(b),
+        };
+        if let Err(f) = result {
+            if let Some(o) = &b.out {
+                let _ = platform::remove_file_if_exists(&o.tmp);
+            }
+            self.n.copied.fetch_sub(b.copied.load(Relaxed), Relaxed);
+            self.n.checked.fetch_sub(b.checked.load(Relaxed), Relaxed);
+            self.fail(b.item.clone(), f);
+        }
+    }
+    fn advance(&self, b: &Big) -> Outcome {
+        let f = &b.item.file;
+        let hashes = b.hashes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // O hash do arquivo é o hash dos hashes dos blocos, o que dispensa calcular em ordem.
+        let full = xxh3_128(&hashes.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>());
+        let reuse = || b.src.try_clone().map_err(Failure::io("Não foi possível abrir"));
+        match (b.stage, &b.out) {
+            (Stage::Hash, _) => {
+                still_same(&b.src, f)?;
+                let src = reuse()?;
+                self.after_hash(b.item.clone(), src, full);
+                return Ok(());
+            }
+            (Stage::Copy, Some(o)) => {
+                let file = o.file.try_clone().map_err(Failure::io("Erro de gravação"))?;
+                self.finish_output(f, &b.src, file, &o.tmp)?;
+                if self.options.verify {
+                    let src = reuse()?;
+                    let file = o.file.try_clone().map_err(Failure::io("Erro de gravação"))?;
+                    let out = Output { tmp: o.tmp.clone(), file };
+                    let next = self.stage(b.item.clone(), Stage::Verify, src, Some(out), hashes);
+                    next.copied.store(b.copied.load(Relaxed), Relaxed);
+                    self.activate(next);
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        let o = b.out.as_ref().expect("só a fase Hash não tem saída");
+        still_same(&b.src, f)?;
+        f.attrs.apply_mode(&o.tmp);
+        let dst = commit(&o.tmp, &b.item)?;
+        self.done(b.item.clone(), &dst, full, b.copied.load(Relaxed), b.checked.load(Relaxed));
+        Ok(())
+    }
+    /// A amostra bateu, mas quem decide é o conteúdo inteiro.
+    fn after_hash(&self, item: Item, src: File, hash: u128) {
+        let key = Key { size: item.file.size, full: true, hash, class: item.file.attrs.link_class() };
+        let mut slot = Some(item);
+        // Os arquivos grandes prontos ficam registrados pela amostra; os que só têm a amostra igual,
+        // pelo conteúdo inteiro.
+        let by_sample = self.lock().known.values().find_map(|k| match k {
+            Known::Ready(c) if c.hash == hash && c.size == key.size => Some(c.clone()),
+            _ => None,
+        });
+        let twin = match by_sample {
+            Some(c) if c.attrs.link_class() == key.class => Some(c),
+            _ => match self.claim(&mut slot, key) {
+                Claim::Twin(t) => Some(t),
+                _ => None,
+            },
+        };
+        let Some(mut item) = slot else { return };
+        if let Some(t) = twin {
+            match self.link_to(item, &t) {
+                Some(i) => item = Item { dedup: false, ..i },
+                None => return,
+            }
+        }
+        self.begin_copy(item, src);
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let get = |c: &AtomicU64| c.load(Relaxed);
+        let n = &self.n;
+        let total = get(&n.total);
+        let work_total = total * (1 + u64::from(self.options.verify));
+        let s = self.lock();
+        Snapshot {
+            finished: self.finished.load(Relaxed),
+            cancelled: self.is_cancelled(),
+            paused: s.paused,
+            notice: s.notice.clone(),
+            bytes_total: total,
+            bytes_done: get(&n.copied).min(total),
+            work_total,
+            work_done: (get(&n.copied) + get(&n.checked)).min(work_total),
+            files_total: get(&n.files),
+            files_done: get(&n.done),
+            files_skipped: get(&n.skipped),
+            files_failed: get(&n.failed),
+            dup_files: get(&n.dup_files),
+            dup_bytes: get(&n.dup_bytes),
+            excluded: self.excluded,
+            packages_purged: get(&n.purged),
+            packages_kept: get(&n.kept),
+            speed: s.speed,
+            seconds: s.seconds,
+            threads: s.target,
+        }
+    }
+}
+
+/// Dá o nome definitivo a `from`. O arquivo antigo só some aqui, com o novo já pronto.
+fn commit(from: &Path, item: &Item) -> Outcome<PathBuf> {
+    let f = &item.file;
+    let what = if item.rename { "Não foi possível mover" } else { "Não foi possível concluir" };
+    match item.placement {
+        Placement::New => {
+            platform::rename_new(from, &f.dst).map_err(Failure::io(what))?;
+            Ok(f.dst.clone())
+        }
+        Placement::Replace => {
+            // Mover por um caminho que leva ao próprio arquivo apagaria o original. Links são
+            // comparados pelo alvo em `settle`, então aqui só importam arquivos.
+            if !f.link && platform::file_id(&f.src).ok() == platform::file_id(&f.dst).ok() {
+                return Err(Failure::new(what, Cause::SameFile));
+            }
+            platform::rename_replace(from, &f.dst).map_err(Failure::io(what))?;
+            Ok(f.dst.clone())
+        }
+        Placement::Numbered => {
+            for n in 2..10_000 {
+                let to = paths::numbered(&f.dst, n);
+                match platform::rename_new(from, &to) {
+                    Ok(()) => return Ok(to),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(Failure::io(what)(e)),
+                }
+            }
+            Err(Failure::io(what)(io::Error::other("há cópias numeradas demais")))
+        }
+    }
+}
+fn unchanged(m: &fs::Metadata, f: &Entry) -> bool {
+    m.len() == f.size && m.modified().is_ok_and(|t| t == f.attrs.modified)
+}
+/// A origem mudou desde que foi aberta? Se sim, a cópia não é confiável.
+fn still_same(src: &File, f: &Entry) -> Outcome {
+    match src.metadata() {
+        Ok(m) if unchanged(&m, f) => Ok(()),
+        Ok(_) => Err(Failure::new("Origem em uso", Cause::Changed)),
+        Err(e) => Err(Failure::io("Não foi possível ler")(e)),
+    }
+}
+fn is_real_dir(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+/// Cria a pasta de destino e os pais que faltarem. Ela pode ser um link para uma pasta.
+fn make_dirs(path: &Path) -> io::Result<()> {
+    if path.is_dir() { Ok(()) } else { fs::create_dir_all(path) }
+}

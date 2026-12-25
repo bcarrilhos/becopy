@@ -1,0 +1,267 @@
+//! Opções da linha de comando e formatação dos textos.
+
+use becopy::{Dedup, Disk, Options, Policy, Profile, Snapshot};
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+pub const HELP: &str = "\
+BeCopy: copia e move arquivos com várias threads
+
+Uso:
+  becopy ORIGEM [ORIGEM...] DESTINO [opções]
+  becopy clean PASTA [PASTA...] [--builds] [--confirm]
+
+DESTINO é a pasta que recebe os itens. Ela é criada se não existir.
+
+Opções:
+  --move                move em vez de copiar; confere antes de apagar a origem
+  --verify              relê o destino e compara com a origem
+  --existing=MODO       o que fazer com arquivos que já existem no destino:
+                          different  substitui se tamanho ou data mudou (padrão)
+                          skip       mantém o que está lá
+                          overwrite  substitui sempre
+                          newer      substitui só se a origem for mais nova
+                          both       mantém os dois
+  --duplicates=MODO     arquivos de mesmo conteúdo: copy (padrão), link ou skip
+  --skip-packages       deixa de fora node_modules, .venv, vendor e afins
+  --skip-builds         deixa de fora target, bin/obj, dist, .next e afins
+  --skip-installers     deixa de fora .msi, .deb, setup.exe e afins
+  --exclude=PADRÃO      nome ou curinga; pode repetir (ex.: --exclude=*.iso)
+  --purge-packages      ao mover, apaga da origem os pacotes deixados de fora
+                        (definitivo, sem Lixeira)
+  --profile=PERFIL      light, auto (padrão) ou max
+  --threads=N           fixa o número de threads
+  --ignore-space        começa mesmo que pareça faltar espaço no destino
+  --details             lista o que ficou de fora e os repetidos
+  --                    daqui em diante, tudo é caminho
+  --help, --version
+
+becopy clean lista as pastas de pacotes e o tamanho de cada uma. Só exclui com
+--confirm. Com --builds, inclui as saídas de compilação.
+
+Código de saída: 0 deu tudo certo, 1 houve falhas, 2 uso incorreto
+";
+
+#[derive(Debug)]
+pub enum Command {
+    Help,
+    Version,
+    Copy(Copy),
+    Clean(Clean),
+}
+#[derive(Debug, Default)]
+pub struct Copy {
+    pub options: Options,
+    pub ignore_space: bool,
+    pub details: bool,
+}
+#[derive(Debug, Default)]
+pub struct Clean {
+    pub roots: Vec<PathBuf>,
+    pub builds: bool,
+    pub confirmed: bool,
+}
+
+pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut args = args.peekable();
+    let cleaning = args.next_if(|a| a == "clean").is_some();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let (mut copy, mut clean) = (Copy::default(), Clean::default());
+    let mut only_paths = false;
+    for arg in args {
+        let text = arg.to_string_lossy().into_owned();
+        if only_paths || !text.starts_with('-') || text == "-" {
+            if arg.is_empty() {
+                return Err("Um dos caminhos está vazio.".into());
+            }
+            paths.push(arg.into());
+            continue;
+        }
+        let (name, value) = text.split_once('=').map_or((text.as_str(), None), |(n, v)| (n, Some(v)));
+        let invalid = || format!("Opção inválida: {text}");
+        let o = &mut copy.options;
+        match (name, value) {
+            ("--", None) => only_paths = true,
+            ("--help" | "-h", None) => return Ok(Command::Help),
+            ("--version" | "-V", None) => return Ok(Command::Version),
+            ("--builds", None) if cleaning => clean.builds = true,
+            ("--skip-builds", None) if !cleaning => o.skip_builds = true,
+            ("--confirm", None) if cleaning => clean.confirmed = true,
+            _ if cleaning => return Err(invalid()),
+            ("--move", None) => o.move_files = true,
+            ("--verify", None) => o.verify = true,
+            ("--skip-packages", None) => o.skip_packages = true,
+            ("--skip-installers", None) => o.skip_installers = true,
+            ("--purge-packages", None) => o.purge = true,
+            ("--ignore-space", None) => copy.ignore_space = true,
+            ("--details", None) => copy.details = true,
+            ("--exclude", Some(v)) if !v.is_empty() => o.exclude.push(v.into()),
+            ("--threads", Some(v)) => {
+                o.threads = Some(v.parse().ok().filter(|n| *n > 0).ok_or_else(invalid)?)
+            }
+            ("--existing", Some(v)) => {
+                o.policy = match v {
+                    "different" => Policy::Different,
+                    "skip" => Policy::Skip,
+                    "overwrite" => Policy::Overwrite,
+                    "newer" => Policy::Newer,
+                    "both" => Policy::KeepBoth,
+                    _ => return Err(invalid()),
+                }
+            }
+            ("--duplicates", Some(v)) => {
+                o.dedup = match v {
+                    "copy" => Dedup::Off,
+                    "link" => Dedup::Link,
+                    "skip" => Dedup::Skip,
+                    _ => return Err(invalid()),
+                }
+            }
+            ("--profile", Some(v)) => {
+                o.profile = match v {
+                    "light" => Profile::Light,
+                    "auto" => Profile::Auto,
+                    "max" => Profile::Max,
+                    _ => return Err(invalid()),
+                }
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if cleaning {
+        if paths.is_empty() {
+            return Err("Diga qual pasta limpar.".into());
+        }
+        clean.roots = paths;
+        return Ok(Command::Clean(clean));
+    }
+    let o = &mut copy.options;
+    if o.purge && !(o.move_files && (o.skip_packages || o.skip_builds)) {
+        return Err("--purge-packages só vale com --move e --skip-packages ou --skip-builds.".into());
+    }
+    match paths.pop() {
+        None => return Ok(Command::Help),
+        Some(_) if paths.is_empty() => return Err("Faltou o destino.".into()),
+        Some(d) => o.dest = d,
+    }
+    o.sources = paths;
+    Ok(Command::Copy(copy))
+}
+
+// ---------------------------------------------------------------- textos
+
+/// Tamanho legível com vírgula decimal: "1,37 GB".
+pub fn bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let (mut v, mut i) = (n as f64, 0);
+    while v >= 1000.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    let digits = match v {
+        _ if i == 0 => 0,
+        v if v >= 100.0 => 0,
+        v if v >= 10.0 => 1,
+        _ => 2,
+    };
+    format!("{v:.digits$} {}", UNITS[i]).replace('.', ",")
+}
+/// Número com ponto de milhar e a palavra no singular ou no plural.
+pub fn plural(n: u64, one: &str, many: &str) -> String {
+    let digits = n.to_string();
+    let mut s = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            s.push('.');
+        }
+        s.push(c);
+    }
+    format!("{s} {}", if n == 1 { one } else { many })
+}
+pub fn duration(seconds: f64) -> String {
+    let s = seconds.round() as u64;
+    match s {
+        _ if seconds < 10.0 => format!("{seconds:.1} s").replace('.', ","),
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min {:02} s", s / 60, s % 60),
+        _ => format!("{} h {:02} min", s / 3600, s % 3600 / 60),
+    }
+}
+pub fn disk(d: Disk) -> &'static str {
+    match d {
+        Disk::Ssd => "SSD",
+        Disk::Hdd => "HD",
+        Disk::Usb => "USB",
+        Disk::Net => "rede",
+    }
+}
+/// Linha de andamento. Cabe em 80 colunas, para o `\r` sempre voltar ao começo dela.
+pub fn progress(s: &Snapshot, verify: bool) -> String {
+    const WIDTH: usize = 20;
+    let part = match (s.work_total, s.finished) {
+        (0, true) => 1.0,
+        (0, false) => 0.0,
+        (t, _) => s.work_done as f64 / t as f64,
+    };
+    let full = (part * WIDTH as f64) as usize;
+    let bar = "█".repeat(full) + &"░".repeat(WIDTH - full);
+    let percent = format!("{:.0}%", (part * 100.0).floor());
+    let mut line = format!("{bar} {percent:>4}  {} de {}", bytes(s.bytes_done), bytes(s.bytes_total));
+    if !s.finished && s.speed > 0.0 {
+        // Com conferência, cada byte é trabalhado duas vezes: mostra a velocidade de cópia.
+        let speed = if verify { s.speed / 2.0 } else { s.speed };
+        let left = s.work_total.saturating_sub(s.work_done) as f64 / s.speed;
+        line += &format!("  {}/s  falta {}", bytes(speed as u64), duration(left));
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> Result<Command, String> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn copy_with_options() {
+        let Ok(Command::Copy(c)) = run(&["a", "b", "c", "--move", "--skip-packages", "--exclude=*.iso"])
+        else {
+            panic!()
+        };
+        assert_eq!(c.options.sources, [PathBuf::from("a"), "b".into()]);
+        assert_eq!(c.options.dest, PathBuf::from("c"));
+        assert!(c.options.move_files && c.options.skip_packages && c.options.exclude == ["*.iso"]);
+    }
+
+    #[test]
+    fn rejects_what_it_does_not_understand() {
+        for args in [
+            &["a"][..],
+            &["a", "b", "--mov"],
+            &["a", "b", "--threads=0"],
+            &["a", "b", "--purge-packages"],
+            &["a", "b", "--confirm"],
+            &["clean"],
+            &["clean", "a", "--move"],
+            &["a", ""],
+        ] {
+            assert!(run(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn double_dash_ends_options() {
+        let Ok(Command::Copy(c)) = run(&["--", "--move", "b"]) else { panic!() };
+        assert!(c.options.sources == [PathBuf::from("--move")] && !c.options.move_files);
+    }
+
+    #[test]
+    fn texts() {
+        assert_eq!(bytes(1_470_000_000), "1,37 GB");
+        assert_eq!(bytes(5), "5 B");
+        assert_eq!(plural(1234567, "x", "arquivos"), "1.234.567 arquivos");
+        assert_eq!(duration(75.0), "1 min 15 s");
+    }
+}

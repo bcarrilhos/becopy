@@ -1,0 +1,403 @@
+//! Leitura das origens. Monta a lista do que fazer sem tocar no destino.
+
+use crate::error::describe;
+use crate::packages::{self, Category};
+use crate::paths::{self, name_key};
+use crate::platform::{self, Attrs, DiskInfo};
+use crate::{Disk, Options};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{self, Metadata};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex};
+
+/// Tipo de uma linha do relatório.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Error,
+    Warning,
+    /// Ficou de fora pelo filtro.
+    Excluded,
+    Duplicate,
+}
+/// Linha do relatório: um arquivo e o que aconteceu com ele.
+#[derive(Clone, Debug)]
+pub struct Issue {
+    pub path: PathBuf,
+    pub msg: String,
+    pub kind: Kind,
+}
+
+/// Um arquivo a copiar ou mover.
+#[derive(Clone, Debug)]
+pub(crate) struct Entry {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub size: u64,
+    pub attrs: Attrs,
+    pub link: bool,
+    /// Já havia algo com este nome no destino.
+    pub exists: bool,
+    pub root: usize,
+}
+/// Uma pasta a criar. As datas são acertadas no fim.
+#[derive(Clone, Debug)]
+pub(crate) struct Dir {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    /// `None` em raízes de disco, cujos atributos não fazem sentido em uma pasta.
+    pub attrs: Option<Attrs>,
+    pub create: bool,
+    pub root: usize,
+}
+/// Um item escolhido pelo usuário.
+#[derive(Clone, Debug)]
+pub(crate) struct Root {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub same_volume: bool,
+    /// Pode ir inteiro com um só rename: mesmo volume, destino livre e nada deixado de fora.
+    pub whole: bool,
+    pub failed: bool,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct PackageDir {
+    pub path: PathBuf,
+    pub root: usize,
+}
+
+/// O que uma operação vai fazer. Nada foi alterado ainda.
+#[derive(Debug)]
+pub struct Plan {
+    pub(crate) options: Options,
+    pub(crate) files: Vec<Entry>,
+    pub(crate) dirs: Vec<Dir>,
+    pub(crate) roots: Vec<Root>,
+    pub(crate) packages: Vec<PackageDir>,
+    pub(crate) src_disk: DiskInfo,
+    pub(crate) dst_disk: DiskInfo,
+    pub(crate) cancelled: bool,
+    pub issues: Vec<Issue>,
+    /// Itens que não puderam ser lidos.
+    pub failed: u64,
+    /// Arquivos e pastas deixados de fora.
+    pub excluded: u64,
+}
+
+impl Plan {
+    /// Lê todas as origens. Erros de leitura entram em `issues`; só um caminho de destino
+    /// inválido impede o plano.
+    pub fn scan(mut options: Options, cancel: &AtomicBool) -> io::Result<Plan> {
+        options.verify |= options.move_files; // nunca apagar a origem sem conferir o destino
+        options.dest = paths::full(&options.dest)?;
+        let base = paths::nearest(&options.dest);
+        let dst_disk = platform::disk_info(base);
+        let volume = platform::file_id(base).ok().map(|i| i.volume);
+        let first = options.sources.first().and_then(|s| paths::full(s).ok());
+        let mut plan = Plan {
+            src_disk: first.map_or_else(|| dst_disk.clone(), |s| platform::disk_info(&s)),
+            dst_disk,
+            files: Vec::new(),
+            dirs: Vec::new(),
+            roots: Vec::new(),
+            packages: Vec::new(),
+            cancelled: false,
+            issues: Vec::new(),
+            failed: 0,
+            excluded: 0,
+            options,
+        };
+        let dest_real = paths::planned(&plan.options.dest);
+        let mut used = HashSet::new();
+        for source in plan.options.sources.clone() {
+            plan.add_root(&source, &dest_real, volume, &mut used, cancel);
+        }
+        plan.cancelled = cancel.load(Relaxed);
+        Ok(plan)
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+    pub fn byte_count(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+    /// Tipo do disco de origem e do de destino.
+    pub fn disks(&self) -> (Disk, Disk) {
+        (self.src_disk.kind, self.dst_disk.kind)
+    }
+    /// Quantos arquivos já existem no destino. O que fazer com eles está em `Options::policy`.
+    pub fn conflict_count(&self) -> usize {
+        self.files.iter().filter(|f| f.exists).count()
+    }
+    /// Bytes que faltam no destino, se faltarem. Não conta arquivos que já existem, porque ainda
+    /// não se sabe quais serão substituídos, nem o que será apenas renomeado.
+    pub fn missing_space(&self) -> Option<u64> {
+        let new = self.files.iter().filter(|f| !f.exists && !self.renames(f.root));
+        let need: u64 = new.map(|f| f.size).sum();
+        let free = platform::free_space(paths::nearest(&self.options.dest))?;
+        need.checked_sub(free).filter(|n| *n > 0)
+    }
+    pub(crate) fn renames(&self, root: usize) -> bool {
+        self.options.move_files && self.roots[root].same_volume
+    }
+
+    fn error(&mut self, path: &Path, msg: impl Into<String>) {
+        self.failed += 1;
+        self.issues.push(Issue { path: path.into(), msg: msg.into(), kind: Kind::Error });
+    }
+    fn warn(&mut self, path: &Path, msg: &str) {
+        self.issues.push(Issue { path: path.into(), msg: msg.into(), kind: Kind::Warning });
+    }
+
+    /// Acrescenta um item escolhido pelo usuário, com tudo o que houver dentro.
+    fn add_root(
+        &mut self,
+        source: &Path,
+        dest_real: &Path,
+        dest_volume: Option<u64>,
+        used: &mut HashSet<OsString>,
+        cancel: &AtomicBool,
+    ) {
+        let (src, meta) = match paths::full(source).and_then(|p| p.symlink_metadata().map(|m| (p, m))) {
+            Ok(x) => x,
+            Err(e) => return self.error(source, describe(&e)),
+        };
+        if meta.is_symlink() && !platform::COPIES_LINKS {
+            return self.warn(&src, LINK_SKIPPED);
+        }
+        let drive = src.file_name().is_none();
+        let mut dst = self.options.dest.join(root_name(&src));
+        let real = if meta.is_symlink() { src.clone() } else { src.canonicalize().unwrap_or(src.clone()) };
+        // Copiar /a para /a/b criaria uma árvore sem fim.
+        if meta.is_dir() && dest_real.starts_with(&real) {
+            return self.error(&src, "Não dá para copiar uma pasta para dentro dela mesma");
+        }
+        // Mesma pasta: vira uma cópia numerada.
+        let here = src.parent().and_then(|p| p.canonicalize().ok());
+        if !drive && here.as_deref() == Some(dest_real) {
+            if self.options.move_files {
+                return self.warn(&src, "Já está no destino");
+            }
+            dst = paths::copy_name(&dst);
+        }
+        // Duas origens com o mesmo nome: a segunda recebe um número.
+        let plain = dst.clone();
+        let mut n = 2;
+        while used.contains(&name_key(dst.as_os_str())) || (n > 2 && paths::exists(&dst)) {
+            dst = paths::numbered(&plain, n);
+            n += 1;
+        }
+        used.insert(name_key(dst.as_os_str()));
+
+        let there = dst.symlink_metadata().ok();
+        let same_volume =
+            dest_volume.is_some() && platform::file_id(&src).ok().map(|i| i.volume) == dest_volume;
+        let root = self.roots.len();
+        self.roots.push(Root {
+            src: src.clone(),
+            dst: dst.clone(),
+            same_volume,
+            whole: self.options.move_files && same_volume && there.is_none() && !drive,
+            failed: false,
+        });
+        if !meta.is_dir() {
+            if !meta.is_file() && !meta.is_symlink() {
+                return self.warn(&src, SPECIAL_SKIPPED);
+            }
+            self.files.push(entry(src, dst, &meta, there.is_some(), root));
+            return;
+        }
+        if there.as_ref().is_some_and(|m| !m.is_dir()) {
+            self.roots[root].failed = true;
+            return self.error(&src, NAME_TAKEN);
+        }
+        let attrs = (!drive).then(|| Attrs::of(&meta));
+        self.dirs.push(Dir { src: src.clone(), dst: dst.clone(), attrs, create: there.is_none(), root });
+        // Se a própria pasta escolhida é um pacote, foi de propósito: copia inteira.
+        let chosen = packages::classify(&src).is_some();
+        let task = Task { src, dst, existed: there.is_some(), filter: !chosen, root };
+        self.walk(task, cancel);
+    }
+
+    /// Percorre uma árvore com algumas threads. Em HD, com uma só.
+    fn walk(&mut self, first: Task, cancel: &AtomicBool) {
+        struct Shared {
+            queue: Vec<Task>,
+            walking: usize,
+        }
+        let threads = if self.src_disk.kind == Disk::Hdd { 1 } else { 4 };
+        let shared = Mutex::new(Shared { queue: vec![first], walking: 0 });
+        let wake = Condvar::new();
+        let options = &self.options;
+        let work = || {
+            let mut all = Found::default();
+            let mut s = shared.lock().unwrap();
+            loop {
+                if let Some(task) = s.queue.pop() {
+                    s.walking += 1;
+                    drop(s);
+                    let sub = read_dir(&task, options, cancel, &mut all);
+                    s = shared.lock().unwrap();
+                    s.walking -= 1;
+                    s.queue.extend(sub);
+                    wake.notify_all();
+                } else if s.walking == 0 {
+                    return all;
+                } else {
+                    s = wake.wait(s).unwrap();
+                }
+            }
+        };
+        let found: Vec<Found> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+            handles.into_iter().map(|h| h.join().expect("a leitura das pastas falhou")).collect()
+        });
+        for f in found {
+            self.files.extend(f.files);
+            self.dirs.extend(f.dirs);
+            self.packages.extend(f.packages);
+            self.issues.extend(f.issues);
+            self.failed += f.failed;
+            self.excluded += f.excluded;
+            for r in f.incomplete {
+                self.roots[r].whole = false;
+            }
+            for r in f.broken {
+                self.roots[r].whole = false;
+                self.roots[r].failed = true;
+            }
+        }
+    }
+}
+
+const LINK_SKIPPED: &str = "Link simbólico ou junção não copiado";
+const SPECIAL_SKIPPED: &str = "Não é um arquivo comum (dispositivo, soquete ou FIFO), não copiado";
+const NAME_TAKEN: &str = "No destino já existe algo com o nome desta pasta que não é uma pasta";
+
+/// Nome que um item recebe no destino. A raiz de um disco não tem nome próprio.
+fn root_name(src: &Path) -> OsString {
+    if let Some(n) = src.file_name() {
+        return n.to_os_string();
+    }
+    let letter = src.to_string_lossy().chars().find(char::is_ascii_alphabetic);
+    letter.map_or("raiz".into(), |c| format!("Disco {c}").into())
+}
+fn entry(src: PathBuf, dst: PathBuf, m: &Metadata, exists: bool, root: usize) -> Entry {
+    let link = m.is_symlink();
+    Entry { src, dst, size: if link { 0 } else { m.len() }, attrs: Attrs::of(m), link, exists, root }
+}
+
+/// Pasta a ler.
+struct Task {
+    src: PathBuf,
+    dst: PathBuf,
+    /// A pasta já existia no destino, então pode haver conflitos.
+    existed: bool,
+    filter: bool,
+    root: usize,
+}
+/// O que uma thread de leitura encontrou.
+#[derive(Default)]
+struct Found {
+    files: Vec<Entry>,
+    dirs: Vec<Dir>,
+    packages: Vec<PackageDir>,
+    issues: Vec<Issue>,
+    failed: u64,
+    excluded: u64,
+    /// Raízes das quais algo ficou de fora.
+    incomplete: HashSet<usize>,
+    /// Raízes em que algo não pôde ser lido.
+    broken: HashSet<usize>,
+}
+impl Found {
+    fn error(&mut self, path: &Path, msg: String, root: usize) {
+        self.failed += 1;
+        self.broken.insert(root);
+        self.issues.push(Issue { path: path.into(), msg, kind: Kind::Error });
+    }
+    fn exclude(&mut self, path: &Path, why: &str, root: usize) {
+        self.excluded += 1;
+        self.incomplete.insert(root);
+        self.issues.push(Issue { path: path.into(), msg: why.into(), kind: Kind::Excluded });
+    }
+}
+
+/// Lê uma pasta e devolve as subpastas a ler.
+fn read_dir(t: &Task, o: &Options, cancel: &AtomicBool, out: &mut Found) -> Vec<Task> {
+    let mut sub = Vec::new();
+    if cancel.load(Relaxed) {
+        return sub;
+    }
+    let entries = match fs::read_dir(&t.src) {
+        Ok(e) => e,
+        Err(e) => {
+            out.error(&t.src, format!("Não foi possível ler a pasta: {}", describe(&e)), t.root);
+            return sub;
+        }
+    };
+    // Nomes que já existem no destino, e se são pastas de verdade.
+    let mut have: HashMap<OsString, bool> = HashMap::new();
+    if t.existed {
+        for e in fs::read_dir(&t.dst).into_iter().flatten().flatten() {
+            have.insert(name_key(&e.file_name()), e.file_type().is_ok_and(|k| k.is_dir()));
+        }
+    }
+    for e in entries {
+        if cancel.load(Relaxed) {
+            return sub;
+        }
+        let (e, meta) = match e.and_then(|e| e.metadata().map(|m| (e, m))) {
+            Ok(x) => x,
+            Err(e) => {
+                out.error(&t.src, format!("Não foi possível ler um item: {}", describe(&e)), t.root);
+                continue;
+            }
+        };
+        let name = e.file_name();
+        let (src, dst) = (t.src.join(&name), t.dst.join(&name));
+        if t.filter {
+            if o.exclude.iter().any(|p| paths::matches(&name, p)) {
+                out.exclude(&src, "Está na sua lista", t.root);
+                continue;
+            }
+            if meta.is_dir() && (o.skip_packages || o.skip_builds) {
+                let why = match packages::classify(&src) {
+                    Some(Category::Deps) if o.skip_packages => Some("Pacotes de dependências"),
+                    Some(Category::Build) if o.skip_builds => Some("Saída de compilação"),
+                    _ => None,
+                };
+                if let Some(why) = why {
+                    out.exclude(&src, why, t.root);
+                    out.packages.push(PackageDir { path: src, root: t.root });
+                    continue;
+                }
+            }
+            if meta.is_file() && o.skip_installers && packages::is_installer(&name) {
+                out.exclude(&src, "Instalador", t.root);
+                continue;
+            }
+        }
+        let there = have.get(&name_key(&name)).copied();
+        if meta.is_dir() {
+            if there == Some(false) {
+                out.error(&src, NAME_TAKEN.into(), t.root);
+                continue;
+            }
+            let create = there.is_none();
+            let attrs = Some(Attrs::of(&meta));
+            out.dirs.push(Dir { src: src.clone(), dst: dst.clone(), attrs, create, root: t.root });
+            sub.push(Task { src, dst, existed: !create, filter: t.filter, root: t.root });
+        } else if meta.is_file() || (meta.is_symlink() && platform::COPIES_LINKS) {
+            out.files.push(entry(src, dst, &meta, there.is_some(), t.root));
+        } else {
+            // Não marca a raiz como incompleta: um rename da pasta inteira leva estes itens junto.
+            let msg = if meta.is_symlink() { LINK_SKIPPED } else { SPECIAL_SKIPPED };
+            out.issues.push(Issue { path: src, msg: msg.into(), kind: Kind::Warning });
+        }
+    }
+    sub
+}

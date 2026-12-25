@@ -1,0 +1,28 @@
+//! Motor de cópia do BeCopy. Não depende de interface nem de sistema operacional.
+//!
+//! Caminho de uma operação:
+//!
+//! 1. [`Plan::scan`] lê todas as origens, sem tocar no destino.
+//! 2. Quem chama olha o plano (conflitos, pacotes, espaço) e decide se segue.
+//! 3. [`Job::start`] executa o plano em threads próprias e publica [`Snapshot`].
+//!
+//! Regras que o código não pode quebrar:
+//!
+//! 1. Um arquivo existente só é substituído quando o novo está completo (temporário + rename).
+//! 2. Ao mover entre discos, a origem só é apagada depois de copiar e conferir (`Job::done`).
+//! 3. Nada é criado por cima de um arquivo que a leitura inicial não viu (`create_new`).
+//! 4. A exclusão de pacotes não segue links nem sai da pasta do pacote (`packages::remove_tree`).
+
+mod buffer;
+mod error;
+mod job;
+mod options;
+pub mod packages;
+mod paths;
+mod plan;
+pub mod platform;
+mod tuner;
+
+pub use job::{Job, Snapshot};
+pub use options::{Dedup, Disk, Options, Policy, Profile};
+pub use plan::{Issue, Kind, Plan};
