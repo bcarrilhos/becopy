@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 struct Temp(PathBuf);
@@ -307,7 +308,8 @@ fn runs_a_command_at_the_end() {
     sample(&t);
     let out = t.path("result.txt");
     let command = if cfg!(windows) {
-        format!("echo %BECOPY_STATUS% %BECOPY_COPIED%> \"{}\"", out.display())
+        // O desvio vem antes: em "3> arquivo", o cmd leria o 3 como o número da saída.
+        format!("> \"{}\" echo %BECOPY_STATUS% %BECOPY_COPIED%", out.display())
     } else {
         format!("echo $BECOPY_STATUS $BECOPY_COPIED > '{}'", out.display())
     };
@@ -325,17 +327,21 @@ fn runs_a_command_at_the_end() {
 struct Drive {
     root: PathBuf,
     target: PathBuf,
+    /// As letras são da máquina toda: um teste por vez, para um não tirar o disco do outro.
+    _turn: MutexGuard<'static, ()>,
 }
 impl Drive {
     /// `None` se esta máquina não tem como simular.
     fn new(t: &Temp) -> Option<Drive> {
+        static TURN: Mutex<()> = Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let drive = if cfg!(windows) {
             let letter = ('P'..='Y').rev().find(|c| !Path::new(&format!("{c}:\\")).exists())?;
             let target = t.path("disk");
-            Drive { root: format!("{letter}:\\").into(), target }
+            Drive { root: format!("{letter}:\\").into(), target, _turn }
         } else {
             let target = PathBuf::from(format!("/dev/shm/{}", t.0.file_name()?.to_str()?));
-            Drive { root: t.path("disk"), target }
+            Drive { root: t.path("disk"), target, _turn }
         };
         fs::create_dir_all(&drive.target).ok()?;
         drive.plug();
