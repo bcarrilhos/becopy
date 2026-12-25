@@ -4,7 +4,7 @@ Copiador de arquivos multithread em Rust, para Windows, Linux e Redox OS. Ajusta
 
 ![Cópia em andamento na janela](docs/images/window-progress.png)
 
-> **Em desenvolvimento.** O terminal já funciona no Windows e no Linux, e a janela, no Windows. A integração com o Explorer ainda não existe, e o Redox OS só foi verificado na compilação.
+> **Em desenvolvimento.** O terminal já funciona no Windows e no Linux, e a janela e a integração com o Explorer, no Windows. O Redox OS só foi verificado na compilação.
 
 ## O que faz
 
@@ -24,7 +24,7 @@ O motor de cópia é o mesmo em todos os sistemas. O que muda é a integração 
 
 | Sistema | Hoje | Previsto |
 |---|---|---|
-| Windows 10 (1607 ou mais novo) e 11, 64 bits | Janela e terminal | Integração com o Explorer |
+| Windows 10 (1607 ou mais novo) e 11, 64 bits | Janela, Explorer e terminal | Instalador |
 | Linux, 64 bits | Terminal | Janela |
 | Redox OS | Compila, ainda não testado | Terminal, depois janela |
 
@@ -49,6 +49,20 @@ Se houver pacotes ou arquivos que já existem no destino, ele pergunta antes de 
 O que falhar aparece em um relatório, que pode ser salvo em CSV, e dá para tentar de novo só essa parte. As Opções guardam as preferências e testam a velocidade dos discos:
 
 ![Opções](docs/images/window-options.png)
+
+## Usar pelo Explorer
+
+Em Opções, ligue **Usar nas cópias do Explorer**. Colar, recortar e arrastar arquivos passam a abrir o BeCopy. Ele deixa com o Windows os casos especiais: criar atalhos, arquivos dentro de ZIP ou em celulares e pastas que pedem permissão de administrador. As cópias feitas pelo BeCopy não entram no Ctrl+Z do Explorer.
+
+**Itens no botão direito do Explorer** acrescenta "Copiar com BeCopy…" e "Mover com BeCopy…". No Windows 11, eles ficam em "Mostrar mais opções".
+
+As duas opções valem só para o seu usuário e não pedem administrador. Antes de apagar o programa, desligue as duas. `becopy_explorer.dll` precisa ficar na mesma pasta que `becopy-gui.exe`.
+
+## Fila
+
+Com várias cópias pedidas, uma espera a outra terminar, em vez de disputarem o disco. As perguntas aparecem logo, então dá para responder tudo e sair de perto. **Começar agora** fura a fila, e a opção Fila de cópias a desliga. Mover dentro do mesmo disco não espera, porque termina na hora.
+
+![Cópia esperando a vez na fila](docs/images/window-queue.png)
 
 ## Usar no terminal
 
@@ -126,7 +140,7 @@ Estas regras o código não pode quebrar:
 Com o [Rust](https://rustup.rs) 1.89 ou mais novo:
 
 ```bash
-cargo build --release   # target/release/becopy e, no Windows, becopy-gui.exe
+cargo build --release   # target/release/becopy e, no Windows, becopy-gui.exe e becopy_explorer.dll
 cargo test --release
 ```
 
@@ -138,12 +152,15 @@ cargo test --release
 | `src/probe.rs` | Mede a velocidade de leitura de um disco |
 | `src/disks.rs` | Guarda as medidas e testa discos novos em segundo plano |
 | `src/operation.rs` | Junta leitura, perguntas e cópia, para a janela |
+| `src/queue.rs` | Fila de operações |
 | `src/settings.rs` | Preferências da janela |
 | `src/eta.rs` | Calcula o tempo que falta |
 | `src/packages.rs` | Reconhece, mede e exclui pastas de pacotes |
 | `src/platform/` | O que muda entre Windows, Linux e Redox OS |
 | `src/main.rs`, `src/cli.rs` | Programa de terminal |
 | `src/gui/` | Janela do Windows |
+| `src/explorer.rs` | Registro da extensão do Explorer e pedidos dela |
+| `explorer/` | Extensão do Explorer, uma DLL |
 | `tests/` | Testes de ponta a ponta |
 
 ## Contribuir
