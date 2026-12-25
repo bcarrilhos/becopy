@@ -19,6 +19,8 @@ mod buffer;
 pub mod disks;
 mod error;
 mod eta;
+#[cfg(windows)]
+pub mod explorer;
 mod job;
 pub mod operation;
 mod options;
@@ -27,6 +29,7 @@ mod paths;
 mod plan;
 pub mod platform;
 mod probe;
+pub mod queue;
 pub mod settings;
 pub mod text;
 mod tuner;

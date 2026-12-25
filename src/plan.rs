@@ -183,6 +183,10 @@ impl Plan {
         let free = platform::free_space(paths::nearest(&self.options.dest))?;
         need.checked_sub(free).filter(|n| *n > 0)
     }
+    /// Mover dentro do mesmo disco só troca nomes, e termina na hora.
+    pub(crate) fn only_renames(&self) -> bool {
+        (0..self.roots.len()).all(|r| self.renames(r))
+    }
     pub(crate) fn renames(&self, root: usize) -> bool {
         self.options.move_files && self.roots[root].same_volume
     }

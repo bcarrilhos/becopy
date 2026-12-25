@@ -5,12 +5,17 @@
 
 use crate::packages::{self, Package};
 use crate::plan::Found;
+use crate::queue::{Queue, Ticket};
 use crate::text::{bytes, plural};
 use crate::{Disk, Issue, Job, Kind, Options, Plan, Policy, Profile, Sample, Snapshot};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// De quanto em quanto tempo uma operação na fila confere se chegou a vez.
+const TURN: Duration = Duration::from_millis(100);
 
 /// Em que ponto a operação está.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,6 +26,8 @@ pub enum Stage {
     AskPackages,
     /// Espera [`Operation::answer_conflicts`].
     AskConflicts,
+    /// Pronta, esperando a vez na fila. [`Operation::start_now`] passa na frente.
+    Waiting,
     Copying,
     /// Excluindo pastas de pacotes.
     Purging,
@@ -57,6 +64,8 @@ pub struct Status {
     /// Tipo do disco de origem e do de destino.
     pub disks: Option<(Disk, Disk)>,
     pub issue_count: usize,
+    /// Quantas operações da fila terminam antes desta.
+    pub ahead: usize,
 }
 
 /// O que a operação faz.
@@ -92,6 +101,8 @@ struct State {
     /// Relatório até o começo da cópia. Depois, quem tem o relatório é `job`.
     issues: Vec<Issue>,
     profile: Profile,
+    /// Não espera a vez na fila.
+    now: bool,
 }
 struct Shared {
     state: Mutex<State>,
@@ -101,6 +112,7 @@ struct Shared {
     found: Mutex<Arc<Found>>,
     /// Arquivos excluídos em uma limpeza.
     removed: AtomicU64,
+    ticket: Mutex<Ticket>,
 }
 
 pub struct Operation {
@@ -110,17 +122,23 @@ pub struct Operation {
 }
 impl Operation {
     pub fn start(request: Request) -> Operation {
+        Operation::start_in(&Arc::default(), request, false)
+    }
+    /// Começa uma operação que faz parte de uma fila. Com `wait`, ela só grava depois que as
+    /// anteriores terminarem. Uma limpeza nunca espera.
+    pub fn start_in(queue: &Arc<Queue>, request: Request, wait: bool) -> Operation {
         let profile = match &request {
             Request::Copy { options, .. } => options.profile,
             Request::Clean { .. } => Profile::default(),
         };
         let shared = Arc::new(Shared {
-            state: Mutex::new(State { profile, ..Default::default() }),
+            state: Mutex::new(State { profile, now: !wait, ..Default::default() }),
             answered: Condvar::new(),
             cancel: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             found: Mutex::default(),
             removed: AtomicU64::new(0),
+            ticket: Mutex::new(queue.ticket()),
         });
         let mut o = Operation { request, shared, main: None };
         let request = o.request.clone();
@@ -140,6 +158,7 @@ impl Operation {
                 s.error(PathBuf::new(), "Erro interno. A operação foi cancelada".into());
                 s.cancel.store(true, Relaxed);
             }
+            s.ticket().finish();
             s.lock().status.stage = Stage::Done;
             s.finished.store(true, Relaxed);
         }));
@@ -176,6 +195,11 @@ impl Operation {
             None => {}
         }
     }
+    /// Deixa de esperar a vez na fila.
+    pub fn start_now(&self) {
+        self.shared.lock().now = true;
+        self.shared.answered.notify_all();
+    }
     /// Cancela. O que já foi concluído fica no destino.
     pub fn cancel(&self) {
         if self.finished() {
@@ -207,8 +231,17 @@ impl Operation {
         let job = self.shared.lock().job.clone();
         let Some(plan) = job.and_then(|j| j.retry_plan()) else { return false };
         self.join();
-        self.shared.lock().status.stage = Stage::Copying;
-        self.spawn(move |s| s.execute(plan));
+        {
+            let mut s = self.shared.lock();
+            s.status.stage = Stage::Copying;
+            // Quem pediu a nova tentativa está olhando para ela.
+            s.now = true;
+        }
+        self.spawn(move |s| {
+            if s.wait_turn() {
+                s.execute(plan);
+            }
+        });
         true
     }
     fn join(&mut self) {
@@ -227,6 +260,26 @@ impl Drop for Operation {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn ticket(&self) -> MutexGuard<'_, Ticket> {
+        self.ticket.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Espera a vez na fila. `false` se a operação foi cancelada.
+    fn wait_turn(&self) -> bool {
+        let mut s = self.lock();
+        loop {
+            if self.cancelled() {
+                return false;
+            }
+            match self.ticket().start(s.now) {
+                Ok(()) => return true,
+                Err(ahead) => {
+                    s.status.stage = Stage::Waiting;
+                    s.status.ahead = ahead;
+                }
+            }
+            s = self.answered.wait_timeout(s, TURN).unwrap_or_else(|e| e.into_inner()).0;
+        }
     }
     fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
@@ -324,9 +377,20 @@ impl Shared {
             let Some(Answer::Policy(p)) = answer else { return };
             plan.set_policy(p);
         }
+        let (files, size) = (plan.file_count() as u64, plan.byte_count());
+        {
+            let c = &mut self.lock().status.copy;
+            (c.files_total, c.bytes_total) = (files, size);
+        }
+        if plan.only_renames() {
+            self.lock().now = true;
+        }
+        if !self.wait_turn() {
+            return;
+        }
+        // Só agora, porque as operações anteriores também ocupam o destino.
         if let Some(n) = plan.missing_space() {
             let notice = format!("Faltam {} no destino. Libere espaço ou continue assim mesmo.", bytes(n));
-            let (files, size) = (plan.file_count() as u64, plan.byte_count());
             let answer = self.ask(|s| {
                 s.stage = Stage::Copying;
                 s.copy = Snapshot {

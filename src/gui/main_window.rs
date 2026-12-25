@@ -7,6 +7,7 @@ use crate::frame::{self, BAR, Frame};
 use crate::theme::*;
 use crate::win::{self, Child, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use becopy::disks::{self, Catalog, Connected};
+use becopy::explorer;
 use becopy::operation::Request;
 use becopy::settings::{Packages, Settings, Startup};
 use becopy::text::{bytes, disk, plural};
@@ -54,9 +55,13 @@ pub const PROFILE: [u16; 3] = [130, 131, 132];
 pub const AUTO_START: u16 = 133;
 const STARTUP: [u16; 3] = [134, 135, 136];
 const AUTO_TEST: u16 = 137;
+pub const EXPLORER: u16 = 138;
+const EXPLORER_DEDUP: u16 = 139;
+pub const QUEUE: u16 = 140;
+const EXPLORER_MENU: u16 = 141;
 /// Itens que podem aparecer no menu da bandeja. A posição é o bit em `Settings::tray_menu`.
 const TRAY_FIRST: u16 = 160;
-pub const TRAY_ITEMS: [&str; 7] = [
+pub const TRAY_ITEMS: [&str; 9] = [
     "Pacotes (node_modules, .venv…)",
     "Arquivos repetidos",
     "Desempenho",
@@ -64,6 +69,8 @@ pub const TRAY_ITEMS: [&str; 7] = [
     "Iniciar com o Windows",
     "Limpar pacotes de uma pasta",
     "Colar arquivos copiados em…",
+    "Usar nas cópias do Explorer",
+    "Fila: uma cópia por vez",
 ];
 /// Botões "Testar", um por disco.
 const DISK_FIRST: u16 = 180;
@@ -190,16 +197,19 @@ impl MainWindow {
         };
         let switch = |id, text: &str| drop(add(id, text, Look::Switch, BACK));
         // O texto dos interruptores não aparece, mas é o que os leitores de tela falam.
+        switch(EXPLORER, "Usar nas cópias do Explorer");
         group(PACKAGES, ["Perguntar", "Deixar de fora", "Copiar tudo"]);
         switch(PURGE, "Ao mover, excluir os pacotes da origem");
         switch(BUILDS, "Tratar compilados como pacotes");
         group(DEDUP, ["Copiar todos", "Vincular", "Copiar só um"]);
+        switch(EXPLORER_DEDUP, "Repetidos também nas cópias do Explorer");
         self.exclude.set(edit(EXCLUDE));
         let hint = win::wide("*.iso; temp");
         win::send(self.exclude.get(), EM_SETCUEBANNER, 1, hint.as_ptr() as LPARAM);
         win::set_text(self.exclude.get(), app().settings().exclude);
         switch(INSTALLERS, "Deixar instaladores de fora");
         switch(VERIFY, "Conferir depois de copiar");
+        switch(QUEUE, "Fila de cópias");
         group(PROFILE, ["Leve", "Automático", "Máximo"]);
         switch(AUTO_TEST, "Testar os discos novos");
         for id in (DISK_FIRST..).take(DISKS_MAX) {
@@ -207,6 +217,7 @@ impl MainWindow {
         }
         switch(AUTO_START, "Iniciar com o Windows");
         group(STARTUP, ["Na bandeja", "Minimizado", "A janela"]);
+        switch(EXPLORER_MENU, "Itens no botão direito do Explorer");
         add(RESET, "Restaurar o padrão", Look::Normal, BACK);
         for (id, text) in (TRAY_FIRST..).zip(TRAY_ITEMS) {
             add(id, text, Look::Check, BACK);
@@ -251,6 +262,16 @@ impl MainWindow {
         drop(all);
         self.sync();
     }
+    /// "Copiar com BeCopy…" no Explorer: só falta escolher o destino.
+    pub fn pick_dest(&self, files: Vec<PathBuf>, move_files: bool) {
+        self.sources.borrow_mut().clear();
+        self.open(Some(PAGE_COPY), SW_SHOWNORMAL);
+        self.add_sources(files);
+        if let Some(p) = dialogs::browse(self.hwnd.get(), true, false).first() {
+            win::set_text(self.dest.get(), p);
+            win::focus(self.buttons.get(if move_files { MOVE } else { COPY }).hwnd);
+        }
+    }
     pub fn refresh(&self) {
         self.sync();
         self.layout();
@@ -273,6 +294,13 @@ impl MainWindow {
         b.set_on(VERIFY, c.verify);
         b.set_on(AUTO_TEST, self.auto_test.get());
         b.set_on(AUTO_START, starts);
+        b.set_on(EXPLORER, c.explorer);
+        b.set_on(EXPLORER_MENU, c.explorer_menu);
+        b.set_on(EXPLORER_DEDUP, c.explorer_dedup && c.dedup != Dedup::Off);
+        b.set_on(QUEUE, c.queue);
+        b.get(EXPLORER).enable(has_extension() || c.explorer);
+        b.get(EXPLORER_MENU).enable(has_extension() || c.explorer_menu);
+        b.get(EXPLORER_DEDUP).enable(c.dedup != Dedup::Off);
         b.get(PURGE).enable(c.packages == Packages::Skip);
         b.get(BUILDS).enable(c.packages != Packages::Copy);
         STARTUP.iter().for_each(|id| b.get(*id).enable(starts));
@@ -315,7 +343,14 @@ impl MainWindow {
             sub: sub.into(),
             ids: ids.to_vec(),
         };
+        let missing = "Falta o arquivo becopy_explorer.dll na pasta do programa";
+        let explorer = |sub| if has_extension() { sub } else { missing };
         let mut rows = vec![
+            row(
+                "Usar nas cópias do Explorer",
+                explorer("Ctrl+V e arrastar no Explorer passam a usar o BeCopy"),
+                &[EXPLORER],
+            ),
             row("Pastas de pacotes", "node_modules, .venv, vendor e similares", &PACKAGES),
             row(
                 "Ao mover, excluir os pacotes da origem",
@@ -328,8 +363,18 @@ impl MainWindow {
                 &[BUILDS],
             ),
             row("Arquivos repetidos", "Se vinculados, editar um altera os outros", &DEDUP),
-            row("Deixar de fora", "Instaladores (.msi, setup.exe) e outros nomes ou curingas", &[INSTALLERS]),
+            row(
+                "Repetidos também nas cópias do Explorer",
+                "Desligado, o Ctrl+V copia todos os arquivos, como o Windows",
+                &[EXPLORER_DEDUP],
+            ),
+            row(
+                "Deixar de fora nas cópias desta janela",
+                "Instaladores (.msi, setup.exe) e outros nomes ou curingas",
+                &[INSTALLERS],
+            ),
             row("Conferir depois de copiar", "Relê o destino e compara. Mover sempre confere", &[VERIFY]),
+            row("Fila de cópias", "Uma cópia espera a outra terminar, em vez de disputar o disco", &[QUEUE]),
             row("Desempenho", "Quanto do processador e da memória a cópia pode usar", &PROFILE),
             row(
                 "Testar os discos novos",
@@ -352,6 +397,11 @@ impl MainWindow {
                 "Ao iniciar com o Windows, abrir",
                 "Pelo ícone do programa, a janela sempre aparece",
                 &STARTUP,
+            ),
+            row(
+                "Itens no botão direito do Explorer",
+                explorer("“Copiar com BeCopy…” e “Mover com BeCopy…”"),
+                &[EXPLORER_MENU],
             ),
         ]);
         rows
@@ -732,7 +782,7 @@ impl MainWindow {
                 if let Some(dest) = self.destination()
                     && !sources.is_empty()
                 {
-                    app().copy(sources, dest, id == MOVE, false);
+                    app().copy(sources, dest, id == MOVE);
                 }
             }
             REPORT => {
@@ -744,6 +794,15 @@ impl MainWindow {
             BUILDS => change(&|c| c.builds = !c.builds),
             INSTALLERS => change(&|c| c.skip_installers = !c.skip_installers),
             VERIFY => change(&|c| c.verify = !c.verify),
+            EXPLORER => app().set_explorer(|c| c.explorer = !c.explorer),
+            EXPLORER_MENU => app().set_explorer(|c| c.explorer_menu = !c.explorer_menu),
+            EXPLORER_DEDUP => change(&|c| c.explorer_dedup = !c.explorer_dedup),
+            QUEUE => {
+                change(&|c| c.queue = !c.queue);
+                if !app().settings().queue {
+                    app().windows().iter().filter(|w| w.active()).for_each(|w| w.start_now());
+                }
+            }
             AUTO_START => win::set_runs_at_startup(!win::runs_at_startup()),
             AUTO_TEST => self.set_auto_test(!self.auto_test.get()),
             RESET => self.reset(),
@@ -778,7 +837,7 @@ impl MainWindow {
         let ask = "Voltar todas as opções ao padrão?";
         if win::message_box(self.hwnd.get(), ask, MB_YESNO | MB_ICONQUESTION) == IDYES {
             // O aviso da bandeja não é uma opção: quem já viu não precisa ver de novo.
-            app().change(|c| *c = Settings { tray_notice: c.tray_notice, ..Settings::default() });
+            app().set_explorer(|c| *c = Settings { tray_notice: c.tray_notice, ..Settings::default() });
             win::set_text(self.exclude.get(), "");
             win::set_runs_at_startup(false);
             self.set_auto_test(true);
@@ -788,6 +847,12 @@ impl MainWindow {
     pub fn clean_request(roots: Vec<PathBuf>) -> Request {
         Request::Clean { roots, builds: app().settings().builds }
     }
+}
+/// A DLL da extensão está junto do programa?
+fn has_extension() -> bool {
+    thread_local!(static FOUND: bool = std::env::current_exe()
+        .is_ok_and(|p| p.with_file_name(explorer::LIBRARY).is_file()));
+    FOUND.with(|f| *f)
 }
 impl DiskRow {
     fn key(&self) -> Option<&String> {

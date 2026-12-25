@@ -24,6 +24,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --release --locked
+      # Cola arquivos com o código do próprio Windows, com a extensão do Explorer registrada.
+      - if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked -p becopy-explorer -- --ignored --test-threads=1
 
   redox:
     runs-on: ubuntu-latest
@@ -59,7 +64,7 @@ jobs:
           mkdir -p "$dir" dist
           cp README.md LICENSE "$dir/"
           if [ "$RUNNER_OS" = Windows ]; then
-            cp target/${{ matrix.target }}/release/becopy{,-gui}.exe "$dir/"
+            cp target/${{ matrix.target }}/release/becopy{.exe,-gui.exe,_explorer.dll} "$dir/"
             7z a "dist/$dir.zip" "$dir"
           else
             cp target/${{ matrix.target }}/release/becopy "$dir/"

@@ -11,6 +11,10 @@ keywords = ["copy", "file", "multithreaded", "dedup"]
 categories = ["command-line-utilities", "filesystem"]
 default-run = "becopy"
 
+[workspace]
+members = ["explorer"]
+default-members = [".", "explorer"]
+
 [[bin]]
 name = "becopy"
 path = "src/main.rs"

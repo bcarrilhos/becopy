@@ -8,12 +8,14 @@ use crate::theme::*;
 use crate::tray;
 use crate::win::{self, Child, HFONT, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use becopy::operation::{Operation, PackageChoice, Request, Stage, Status};
+use becopy::queue::Queue;
 use becopy::settings::Packages;
 use becopy::text::{bytes, disk, duration, number, plural, remaining};
 use becopy::{Dedup, Issue, Kind, Policy};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Controls::SetWindowTheme;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -30,6 +32,7 @@ const RETRY: u16 = 213;
 const SAVE: u16 = 214;
 const CLOSE: u16 = 215;
 const LIST: u16 = 216;
+const START_NOW: u16 = 217;
 /// Respostas sobre arquivos que já existem, na ordem em que aparecem.
 const CONFLICTS: [(u16, Policy, &str, &str); 5] = [
     (207, Policy::Overwrite, "Substituir os arquivos no destino", ""),
@@ -81,7 +84,8 @@ impl Drop for CopyWindow {
 
 impl CopyWindow {
     /// Cria a janela, ainda escondida, e inicia a operação.
-    pub fn start(request: Request, cut: bool) -> CopyWindow {
+    /// Com `wait`, a cópia espera a vez na fila.
+    pub fn start(queue: &Arc<Queue>, request: Request, wait: bool, cut: bool) -> CopyWindow {
         // SAFETY: textos terminados em zero.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -116,6 +120,7 @@ impl CopyWindow {
         add(RETRY, "Tentar de novo", Look::Primary);
         add(SAVE, "Salvar relatório…", Look::Normal);
         add(CLOSE, "Fechar", Look::Normal);
+        add(START_NOW, "Começar agora", Look::Normal);
         let style = WS_VSCROLL | WS_HSCROLL | (LBS_NOINTEGRALHEIGHT | LBS_NOSEL) as u32;
         let list = win::child(hwnd, &Child { class: "LISTBOX", text: "", style, id: LIST });
         let list_font = new_font(12, 400);
@@ -131,7 +136,7 @@ impl CopyWindow {
             list_font: Cell::new(list_font),
             frame: Frame::fixed(),
             buttons,
-            operation: RefCell::new(Operation::start(request)),
+            operation: RefCell::new(Operation::start_in(queue, request, wait)),
             status: RefCell::default(),
             issues: RefCell::default(),
             active: Cell::new(true),
@@ -152,6 +157,13 @@ impl CopyWindow {
     }
     pub fn paused(&self) -> bool {
         self.status.borrow().copy.paused
+    }
+    /// Esperando a vez na fila.
+    pub fn waiting(&self) -> bool {
+        self.status.borrow().stage == Stage::Waiting
+    }
+    pub fn start_now(&self) {
+        self.operation.borrow().start_now();
     }
     pub fn pause(&self, on: bool) {
         self.operation.borrow().pause(on);
@@ -254,6 +266,12 @@ impl CopyWindow {
                         x -= s(6);
                     }
                 }
+                y += s(48);
+            }
+            Stage::Waiting => {
+                y += s(72);
+                put(CANCEL, right - s(30), y + s(1), s(30), s(30));
+                put(START_NOW, m, y, width(START_NOW), s(32));
                 y += s(48);
             }
             Stage::Reading | Stage::Copying | Stage::Purging => {
@@ -361,10 +379,13 @@ impl CopyWindow {
                 self.fill_list();
             }
             self.layout();
-            self.show(true);
-            // O foco não começa em uma resposta que exclui arquivos.
-            let safe = stage == Stage::AskPackages && !self.is_clean() && !self.is_move();
-            win::focus(if safe { self.buttons.get(PACKAGES_1).hwnd } else { self.hwnd });
+            // Quem só espera na fila não precisa de atenção.
+            self.show(stage != Stage::Waiting);
+            if stage != Stage::Waiting {
+                // O foco não começa em uma resposta que exclui arquivos.
+                let safe = stage == Stage::AskPackages && !self.is_clean() && !self.is_move();
+                win::focus(if safe { self.buttons.get(PACKAGES_1).hwnd } else { self.hwnd });
+            }
         } else if visible && changed {
             self.layout();
         } else if visible {
@@ -373,7 +394,7 @@ impl CopyWindow {
         let part = self.part();
         let progress = match stage {
             Stage::Reading => Progress::Unknown,
-            _ if asking || self.paused() => Progress::Paused(part),
+            _ if asking || self.paused() || stage == Stage::Waiting => Progress::Paused(part),
             _ => Progress::Running(part),
         };
         app().taskbar().set(self.hwnd, progress);
@@ -461,6 +482,7 @@ impl CopyWindow {
             Stage::Reading => "Lendo os arquivos",
             Stage::AskPackages => "Pacotes encontrados",
             Stage::AskConflicts => "Substituir ou pular arquivos",
+            Stage::Waiting => "Na fila",
             Stage::Purging => "Excluindo pacotes",
             Stage::Done => "Relatório",
             Stage::Copying => &state,
@@ -492,6 +514,14 @@ impl CopyWindow {
                     "arquivos já existem no destino",
                 );
                 c.text(&n, line(y, 28), Font::Head, INK, LEFT);
+                self.paint_route(c, copy.files_total, y + s(33), right);
+            }
+            Stage::Waiting => {
+                let head = match status.ahead {
+                    1 => "Esperando a outra cópia terminar".into(),
+                    n => format!("Esperando {} cópias terminarem", number(n as u64)),
+                };
+                c.text(&head, line(y, 28), Font::Head, INK, LEFT);
                 self.paint_route(c, copy.files_total, y + s(33), right);
             }
             Stage::Done => {
@@ -705,6 +735,7 @@ impl CopyWindow {
                 self.pull();
             }
             CANCEL => self.cancel(),
+            START_NOW => self.start_now(),
             MORE => {
                 app().change(|c| c.details = !c.details);
                 self.layout();

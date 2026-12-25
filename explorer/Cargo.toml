@@ -1,0 +1,22 @@
+[package]
+name = "becopy-explorer"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Extensão do Explorer do BeCopy"
+license = "MIT"
+repository = "https://github.com/bcarrilhos/becopy"
+publish = false
+
+[lib]
+name = "becopy_explorer"
+crate-type = ["cdylib", "rlib"]
+
+[target."cfg(windows)".dependencies]
+becopy = { path = ".." }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+windows-core = "0.101"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_DataExchange", "Win32_System_Memory"] }
+
+[target."cfg(windows)".dev-dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_System_LibraryLoader"] }

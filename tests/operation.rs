@@ -1,9 +1,11 @@
 //! Testes da operação com perguntas, que a janela usa.
 
 use becopy::operation::{Operation, PackageChoice, Request, Stage, Status};
+use becopy::queue::Queue;
 use becopy::{Kind, Options, Policy};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -153,4 +155,46 @@ fn clean_only_after_the_answer() {
     let s = wait_for(&o, Stage::Done);
     assert_eq!((s.copy.packages_purged, s.copy.purged_files), (1, 1));
     assert!(!t.path("src/node_modules").exists() && t.path("src/a.txt").exists());
+}
+
+#[test]
+fn queued_copies_wait_their_turn() {
+    let t = Temp::new();
+    let queue = Arc::new(Queue::default());
+    let copy = |name: &str, move_files| {
+        let options = Options {
+            sources: vec![t.write(&format!("{name}/{name}.txt"), name)],
+            dest: t.path("out"),
+            move_files,
+            ..Default::default()
+        };
+        Operation::start_in(&queue, Request::Copy { options, ask_packages: false }, true)
+    };
+    // Uma cópia grande e pausada segura a vez.
+    let big = t.path("big.bin");
+    fs::File::create(&big).unwrap().set_len(1 << 30).unwrap();
+    let options = Options { sources: vec![big], dest: t.path("held"), ..Default::default() };
+    let first = Operation::start_in(&queue, Request::Copy { options, ask_packages: false }, true);
+    wait_for(&first, Stage::Copying);
+    first.pause(true);
+
+    let second = copy("b", false);
+    assert_eq!(wait_for(&second, Stage::Waiting).ahead, 1);
+    let third = copy("c", false);
+    assert_eq!(wait_for(&third, Stage::Waiting).ahead, 2);
+    // Mover no mesmo disco é instantâneo e não espera.
+    wait_for(&copy("d", true), Stage::Done);
+    assert!(t.path("out/d.txt").exists() && !t.path("out/b.txt").exists());
+
+    third.start_now();
+    wait_for(&third, Stage::Done);
+    assert!(t.path("out/c.txt").exists() && !t.path("out/b.txt").exists());
+    // Sair da fila não segura quem vem depois.
+    let fourth = copy("e", false);
+    wait_for(&fourth, Stage::Waiting);
+    second.cancel();
+    wait_for(&second, Stage::Done);
+    first.cancel();
+    wait_for(&fourth, Stage::Done);
+    assert!(t.path("out/e.txt").exists() && !t.path("out/b.txt").exists());
 }

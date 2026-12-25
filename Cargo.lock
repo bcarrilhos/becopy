@@ -14,6 +14,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "becopy-explorer"
+version = "0.2.0"
+dependencies = [
+ "becopy",
+ "windows",
+ "windows-core",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "cc"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

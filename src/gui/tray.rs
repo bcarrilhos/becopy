@@ -113,7 +113,8 @@ pub fn menu() {
     // SAFETY: menu recém-criado.
     unsafe { SetMenuDefaultItem(m.0, OPEN.into(), 0) };
     let active: Vec<_> = app.windows().into_iter().filter(|w| w.active()).collect();
-    let all_paused = active.iter().all(|w| w.paused());
+    // Quem espera na fila não tem o que pausar.
+    let all_paused = active.iter().filter(|w| !w.waiting()).all(|w| w.paused());
     if !active.is_empty() {
         let many = active.len() > 1;
         let all = if many { " tudo" } else { "" };
@@ -130,7 +131,7 @@ pub fn menu() {
     if shown(6) {
         m.item(PASTE_INTO, TRAY_ITEMS[6], false, true);
     }
-    if (0..5).any(shown) {
+    if (0..5).chain(7..9).any(shown) {
         m.line();
     }
     let button = |id| main.buttons.get(id);
@@ -150,6 +151,12 @@ pub fn menu() {
     }
     if shown(4) {
         m.item(AUTO_START, TRAY_ITEMS[4], win::runs_at_startup(), true);
+    }
+    if shown(8) {
+        m.item(QUEUE, TRAY_ITEMS[8], settings.queue, true);
+    }
+    if shown(7) {
+        m.item(EXPLORER, TRAY_ITEMS[7], settings.explorer, button(EXPLORER).enabled());
     }
     m.line();
     m.item(CUSTOMIZE, "Personalizar este menu…", false, true);
@@ -189,6 +196,6 @@ fn paste_into() {
         return;
     };
     if let Some(dest) = dialogs::browse(hub, true, false).pop() {
-        app().copy(files, dest, cut, cut);
+        app().paste(files, dest, cut);
     }
 }
