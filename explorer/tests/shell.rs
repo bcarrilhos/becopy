@@ -59,6 +59,7 @@ impl Installed {
         let process = Command::new(&gui).arg("--startup").spawn().unwrap();
         wait_for("registrar", || explorer::program().as_ref() == Some(&gui) && explorer::library().is_some());
         std::thread::sleep(Duration::from_millis(500));
+        machine_wide(true);
         Installed { root, gui, process }
     }
     fn write(&self, name: &str) -> PathBuf {
@@ -81,10 +82,25 @@ impl Drop for Installed {
             let _ = Command::new(&self.gui).arg("--quit").status();
         }
         let _ = self.process.kill();
+        machine_wide(false);
         explorer::unregister();
         assert!(explorer::program().is_none() && explorer::library().is_none());
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// Um processo elevado, como os do GitHub, ignora extensões registradas só para o usuário. O Explorer
+/// não roda elevado. Aqui a classe vai também para a chave da máquina. Sem administrador, falha e não
+/// faz falta.
+fn machine_wide(on: bool) {
+    let key = |root| format!(r"{root}\Software\Classes\CLSID\{}", explorer::CLSID);
+    let mut c = Command::new("reg");
+    if on {
+        c.arg("copy").arg(key("HKCU")).arg(key("HKLM")).args(["/s", "/f"]);
+    } else {
+        c.arg("delete").arg(key("HKLM")).arg("/f");
+    }
+    let _ = c.output();
 }
 
 /// Chama a DLL registrada, com o item padrão que o Windows teria escolhido. Devolve o item que ficou.
@@ -162,7 +178,8 @@ fn paste(source: &Path, dest: &Path, cut: bool) {
         [System.Windows.Forms.Clipboard]::SetDataObject($data, $true)
         (New-Object -ComObject Shell.Application).NameSpace('{}').Self.InvokeVerb('paste')
         $end = (Get-Date).AddSeconds(4)
-        while ((Get-Date) -lt $end) {{ [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -m 50 }}",
+        while ((Get-Date) -lt $end) {{ [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -m 50 }}
+        'extensão: ' + ((Get-Process -Id $PID).Modules.ModuleName -like 'becopy-*')",
         source.display(),
         dest.display()
     );
