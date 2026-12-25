@@ -8,13 +8,17 @@ use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 pub use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 pub use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, IsWindowEnabled, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -93,6 +97,10 @@ pub fn focus(h: HWND) {
     // SAFETY: sem ponteiros.
     unsafe { SetFocus(h) };
 }
+pub fn focused() -> HWND {
+    // SAFETY: sem argumentos.
+    unsafe { GetFocus() }
+}
 pub fn enable(h: HWND, on: bool) {
     // SAFETY: sem ponteiros.
     unsafe { EnableWindow(h, on.into()) };
@@ -124,6 +132,13 @@ pub fn track_leave(h: HWND, frame: bool) {
     };
     // SAFETY: ponteiro válido, com o tamanho preenchido.
     unsafe { TrackMouseEvent(&mut t) };
+}
+/// Canto inferior esquerdo de um controle, em coordenadas da tela.
+pub fn below(h: HWND) -> POINT {
+    let mut r = RECT::default();
+    // SAFETY: ponteiro válido.
+    unsafe { GetWindowRect(h, &mut r) };
+    POINT { x: r.left, y: r.bottom }
 }
 pub fn text(h: HWND) -> String {
     // SAFETY: o tamanho informado é o do vetor.
@@ -189,6 +204,36 @@ pub fn in_modal<T>(f: impl FnOnce() -> T) -> T {
 pub fn message_box(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     // SAFETY: textos terminados em zero.
     in_modal(|| unsafe { MessageBoxW(owner, wide(text).as_ptr(), wide("BeCopy").as_ptr(), style) })
+}
+
+/// Data e hora no fuso da máquina: "hoje, 14:05", "ontem, 09:30" ou "03/12/2026, 18:20".
+pub fn when(t: SystemTime) -> String {
+    let local = |t: SystemTime| {
+        // O Windows conta em intervalos de 100 ns a partir de 1601.
+        let since = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let ticks = since.saturating_mul(10_000_000).saturating_add(116_444_736_000_000_000);
+        let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+        // SAFETY: ponteiros válidos; nulo pede o fuso atual.
+        unsafe {
+            FileTimeToSystemTime(&file, &mut utc);
+            SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local);
+        }
+        local
+    };
+    let (d, now) = (local(t), SystemTime::now());
+    let same = |t: SystemTime| {
+        let o = local(t);
+        (o.wYear, o.wMonth, o.wDay) == (d.wYear, d.wMonth, d.wDay)
+    };
+    let day = if same(now) {
+        "hoje".into()
+    } else if same(now - Duration::from_secs(24 * 3600)) {
+        "ontem".into()
+    } else {
+        format!("{:02}/{:02}/{}", d.wDay, d.wMonth, d.wYear)
+    };
+    format!("{day}, {:02}:{:02}", d.wHour, d.wMinute)
 }
 
 // ---------------------------------------------------------------- registro

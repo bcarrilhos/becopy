@@ -96,8 +96,10 @@ fn networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
             all.push((a.ip, a.broadcast.unwrap_or(Ipv4Addr::BROADCAST)));
         }
     }
-    #[cfg(target_os = "redox")]
-    all.push((Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST));
+    // Sem a lista das placas, o sistema escolhe uma. No Redox, não há como pedir a lista.
+    if all.len() == 1 {
+        all.push((Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST));
+    }
     all
 }
 

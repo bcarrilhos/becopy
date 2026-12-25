@@ -33,7 +33,7 @@ impl Temp {
             skip_packages: true,
             ..Default::default()
         };
-        Operation::start(Request::Copy { options, ask_packages: true })
+        Operation::start(Request::Copy { options, ask_packages: true, review: false })
     }
 }
 impl Drop for Temp {

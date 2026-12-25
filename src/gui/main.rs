@@ -10,8 +10,10 @@
 //! | `dialogs`     | Seletores de arquivo, área de transferência e barra de tarefas |
 //! | `theme`       | Cores, fontes, escala e desenho                              |
 //! | `controls`    | Botões desenhados                                            |
+//! | `list`        | Lista de arquivos e do histórico                             |
 //! | `frame`       | Moldura sem borda, com a barra superior                      |
-//! | `main_window` | Nova cópia, Limpar pacotes, Opções, Menu da bandeja          |
+//! | `main_window` | Nova cópia, Histórico, Limpar pacotes, Opções e bandeja      |
+//! | `network_page` | Rede: outros computadores e o que este compartilha   |
 //! | `copy_window` | Progresso, perguntas e relatório                             |
 //! | `tray`        | Ícone e menu da bandeja                                      |
 //! | `app`         | Estado, operações em andamento, instância única              |
@@ -29,7 +31,11 @@ mod dialogs;
 #[cfg(windows)]
 mod frame;
 #[cfg(windows)]
+mod list;
+#[cfg(windows)]
 mod main_window;
+#[cfg(windows)]
+mod network_page;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]

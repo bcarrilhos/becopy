@@ -3,9 +3,12 @@
 use crate::copy_window::CopyWindow;
 use crate::dialogs::{self, Taskbar};
 use crate::main_window::{DiskNews, MainWindow, PAGE_COPY};
+use crate::network_page::News;
 use crate::theme;
 use crate::tray::{self, TRAY_MESSAGE};
 use crate::win::{self, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use becopy::history::{History, Record};
+use becopy::net::Source;
 use becopy::operation::Request;
 use becopy::settings::{Packages, Settings, Startup};
 use becopy::text::number;
@@ -43,6 +46,7 @@ const REQUEST_MESSAGE: u32 = WM_APP + 1;
 const QUIT_MESSAGE: u32 = WM_APP + 2;
 const CLOSE_MESSAGE: u32 = WM_APP + 3;
 const DISKS_MESSAGE: u32 = WM_APP + 4;
+const NETWORK_MESSAGE: u32 = WM_APP + 20;
 const BUSY: LRESULT = 2;
 const TIMER: usize = 1;
 /// Intervalo entre as tentativas ao esperar outra instância.
@@ -56,6 +60,9 @@ pub struct App {
     last: Cell<HWND>,
     last_summary: RefCell<String>,
     settings: RefCell<Settings>,
+    history: RefCell<History>,
+    /// `None` se o arquivo existe e não pôde ser lido: gravar por cima apagaria o que há nele.
+    history_path: Option<PathBuf>,
     taskbar: Taskbar,
     /// Mensagem que o Explorer manda ao reiniciar.
     taskbar_created: u32,
@@ -87,6 +94,23 @@ impl App {
             let _ = s.save(&p);
         }
         *self.settings.borrow_mut() = s;
+    }
+    pub fn history(&self) -> std::cell::Ref<'_, History> {
+        self.history.borrow()
+    }
+    /// Muda o histórico e grava. Se não der para gravar, vale até o programa sair.
+    pub fn change_history(&self, f: impl FnOnce(&mut History)) {
+        f(&mut self.history.borrow_mut());
+        if let Some(p) = &self.history_path {
+            let _ = self.history.borrow().save(p);
+        }
+        self.main.history_changed();
+    }
+    /// Guarda uma operação que terminou, se a pessoa quer histórico.
+    pub fn remember(&self, r: Record) {
+        if self.settings.borrow().history {
+            self.change_history(|h| h.add(r));
+        }
     }
     /// Janelas das operações, inclusive as escondidas.
     pub fn windows(&self) -> Vec<Rc<CopyWindow>> {
@@ -122,9 +146,28 @@ impl App {
         self.main.refresh();
     }
     pub fn copy(&self, sources: Vec<PathBuf>, dest: PathBuf, move_files: bool, cut: bool) {
+        self.copy_after_review(sources, dest, move_files, cut, false);
+    }
+    /// Como `copy`. Com `review`, mostra antes a lista de arquivos, para a pessoa editar.
+    pub fn copy_after_review(
+        &self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        move_files: bool,
+        cut: bool,
+        review: bool,
+    ) {
         let settings = self.settings();
         let options = settings.options(sources, dest, move_files);
-        self.begin(Request::Copy { options, ask_packages: settings.packages == Packages::Ask }, cut);
+        let ask_packages = settings.packages == Packages::Ask;
+        self.begin(Request::Copy { options, ask_packages, review }, cut);
+    }
+    /// Copia de outro computador da rede.
+    pub fn fetch(&self, from: Source, dest: PathBuf) {
+        let settings = self.settings();
+        let options = settings.options(Vec::new(), dest, false);
+        let ask_packages = settings.packages == Packages::Ask;
+        self.begin(Request::Fetch { from, options, ask_packages }, false);
     }
     /// Limpeza de pacotes. Sempre pergunta antes de excluir.
     pub fn clean(&self, roots: Vec<PathBuf>) {
@@ -243,10 +286,18 @@ fn icon(w: i32, h: i32) -> HICON {
 }
 /// Faz um trabalho demorado em outra thread e entrega o resultado na da interface.
 pub fn in_background(work: impl FnOnce() -> DiskNews + Send + 'static) {
+    background(DISKS_MESSAGE, work);
+}
+/// O mesmo, para a página Rede.
+pub fn network_background(work: impl FnOnce() -> News + Send + 'static) {
+    background(NETWORK_MESSAGE, work);
+}
+/// Cada mensagem leva sempre o mesmo tipo: é por ela que `hub_proc` sabe o que recebeu.
+fn background<T: 'static>(message: u32, work: impl FnOnce() -> T + Send + 'static) {
     let hub = app().hub() as usize;
     std::thread::spawn(move || {
         let news = Box::into_raw(Box::new(work()));
-        if !win::post(hub as HWND, DISKS_MESSAGE, 0, news as LPARAM) {
+        if !win::post(hub as HWND, message, 0, news as LPARAM) {
             // SAFETY: a mensagem não foi, então o conteúdo ainda é nosso.
             drop(unsafe { Box::from_raw(news) });
         }
@@ -306,6 +357,10 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         DISKS_MESSAGE => {
             // SAFETY: só `in_background` manda esta mensagem, com a posse da caixa.
             app.main().disk_news(*unsafe { Box::from_raw(l as *mut DiskNews) });
+        }
+        NETWORK_MESSAGE => {
+            // SAFETY: só `network_background` manda esta mensagem, com a posse da caixa.
+            app.main().network.news(*unsafe { Box::from_raw(l as *mut News) });
         }
         QUIT_MESSAGE => {
             if app.active() > 0 {
@@ -516,6 +571,9 @@ pub fn main() -> ExitCode {
     register(HUB_CLASS, Some(hub_proc));
     register(MAIN_CLASS, Some(main_proc));
     register(COPY_CLASS, Some(copy_proc));
+    let history_path = History::default_path();
+    let history = history_path.as_deref().map(History::load);
+    let history_path = history_path.filter(|_| matches!(history, Some(Ok(_))));
     // Vive até o programa sair: as mensagens do Windows podem chegar a qualquer momento.
     let app = Box::leak(Box::new(App {
         hub: Cell::new(null_mut()),
@@ -524,6 +582,8 @@ pub fn main() -> ExitCode {
         last: Cell::new(null_mut()),
         last_summary: RefCell::default(),
         settings: RefCell::new(Settings::default_path().map(|p| Settings::load(&p)).unwrap_or_default()),
+        history: RefCell::new(history.and_then(Result::ok).unwrap_or_default()),
+        history_path,
         taskbar: Taskbar::new(),
         // SAFETY: texto terminado em zero.
         taskbar_created: unsafe { RegisterWindowMessageW(win::wide("TaskbarCreated").as_ptr()) },
