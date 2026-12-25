@@ -1,0 +1,27 @@
+name: Dúvida
+description: Uma pergunta sobre como o BeCopy funciona ou como usar.
+title: "[Dúvida] "
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Qual é a sua dúvida?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: O que você está tentando fazer?
+      description: Se já tentou algo, conte o que foi.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Sistema
+      options:
+        - Windows
+        - Linux
+        - Redox OS
+        - Não depende do sistema
+    validations:
+      required: true

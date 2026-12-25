@@ -1,0 +1,51 @@
+name: Sugestão
+description: Um recurso novo, uma melhoria ou uma pasta de pacotes a reconhecer.
+title: "[Sugestão] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: O que você quer fazer e hoje não consegue?
+      description: Conte a situação real em que isso faz falta.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Como você gostaria que funcionasse?
+      description: Para uma pasta de pacotes, informe o nome dela, a ferramenta que a cria e o comando que a recria.
+      placeholder: "Ex.: reconhecer a pasta target, criada pelo Cargo e refeita com cargo build"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Sobre qual parte?
+      options:
+        - Copiar e mover
+        - Pastas de pacotes
+        - Arquivos repetidos
+        - Integração com o Explorer ou outro gerenciador de arquivos
+        - Janela
+        - Terminal
+        - Tradução
+        - Outra
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Em quais sistemas isso importa para você?
+      multiple: true
+      options:
+        - Windows
+        - Linux
+        - Redox OS
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Como você resolve isso hoje?
+      description: Outro programa, um script ou um passo manual.

@@ -1,0 +1,100 @@
+name: Problema
+description: Algo falhou, travou ou copiou errado.
+title: "[Problema] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Esta página é pública. Antes de enviar, retire nomes de pastas e arquivos que não queira mostrar.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: O que aconteceu?
+      description: Conte também o que você esperava. Se apareceu uma mensagem de erro, copie o texto dela.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Como repetir o problema?
+      placeholder: |
+        1. Copiei a pasta ...
+        2. Colei em ...
+        3. Apareceu ...
+    validations:
+      required: true
+  - type: dropdown
+    id: data-loss
+    attributes:
+      label: Algum arquivo foi perdido ou danificado?
+      description: Se sim, pare de usar a pasta afetada até entender o que houve.
+      options:
+        - Não
+        - Sim, na origem
+        - Sim, no destino
+        - Sim, na origem e no destino
+        - Não sei
+    validations:
+      required: true
+  - type: dropdown
+    id: operation
+    attributes:
+      label: O que o BeCopy estava fazendo?
+      multiple: true
+      options:
+        - Copiar
+        - Mover
+        - Limpar pacotes (node_modules, .venv e similares)
+        - Vincular arquivos repetidos
+        - Conferir a cópia
+        - Instalar, atualizar ou desinstalar
+        - Outra coisa
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Sistema
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - Redox OS
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: Versão do sistema
+      description: No Linux, informe também a distribuição.
+      placeholder: "Ex.: Windows 11 24H2, Ubuntu 24.04"
+  - type: input
+    id: version
+    attributes:
+      label: Versão do BeCopy
+      description: Se você compilou o código, informe o commit.
+      placeholder: "Ex.: 0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Como você estava usando?
+      options:
+        - Pelo Explorer
+        - Pela janela do BeCopy
+        - Pelo terminal
+    validations:
+      required: true
+  - type: input
+    id: disks
+    attributes:
+      label: Discos de origem e destino
+      description: Tipo de disco e sistema de arquivos, se souber.
+      placeholder: "Ex.: de SSD NTFS para pendrive exFAT"
+  - type: textarea
+    id: details
+    attributes:
+      label: Relatório, capturas de tela e outros detalhes
+      description: Se usa TeraCopy, Ultracopier ou outro copiador, diga aqui.
