@@ -12,7 +12,9 @@ use std::ptr::{null, null_mut};
 use std::time::SystemTime;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::*;
-use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::System::Console::{
+    ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::*;
@@ -482,4 +484,25 @@ pub fn catch_interrupt() {
     }
     // SAFETY: o tratador só mexe em um átomo.
     unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
+}
+
+/// Lê uma linha do teclado sem mostrar o que é digitado. Fora de um terminal, só lê a linha.
+pub fn read_hidden_line() -> io::Result<String> {
+    // SAFETY: handle do próprio processo e ponteiro válido.
+    let (input, old) = unsafe {
+        let h = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0;
+        (h, (GetConsoleMode(h, &mut mode) != 0).then_some(mode))
+    };
+    if let Some(m) = old {
+        // SAFETY: como acima.
+        unsafe { SetConsoleMode(input, m & !ENABLE_ECHO_INPUT) };
+    }
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line);
+    if let Some(m) = old {
+        // SAFETY: devolve o que estava antes.
+        unsafe { SetConsoleMode(input, m) };
+    }
+    read.map(|_| line.trim_end_matches(['\r', '\n']).into())
 }

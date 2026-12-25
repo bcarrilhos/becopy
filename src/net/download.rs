@@ -90,7 +90,12 @@ struct Task {
 impl Plan {
     /// Lê as pastas do outro computador. Falhas em um item entram em `issues`; só a perda da
     /// conexão ou um destino inválido impedem o plano.
-    pub fn scan(source: Source, mut options: Options, cancel: &AtomicBool, found: &Found) -> Result<Plan, String> {
+    pub fn scan(
+        source: Source,
+        mut options: Options,
+        cancel: &AtomicBool,
+        found: &Found,
+    ) -> Result<Plan, String> {
         options.dest = paths::full(&options.dest).map_err(|e| format!("Destino inválido: {e}"))?;
         let dst_disk = platform::disk_info(paths::nearest(&options.dest)).kind;
         let mut plan = Plan {
@@ -154,7 +159,14 @@ impl Plan {
         Ok(())
     }
     /// Acrescenta um item. Se for uma pasta, devolve a leitura dela.
-    fn add(&mut self, i: &Item, path: String, dst: PathBuf, there: Option<bool>, found: &Found) -> Option<Task> {
+    fn add(
+        &mut self,
+        i: &Item,
+        path: String,
+        dst: PathBuf,
+        there: Option<bool>,
+        found: &Found,
+    ) -> Option<Task> {
         if !i.dir {
             found.add(1, i.size);
             let exists = there.is_some();
@@ -289,7 +301,8 @@ fn classify(
     name: &str,
     beside: &[Item],
 ) -> Result<Option<Category>, NetError> {
-    let has = |items: &[Item], f: &str| items.iter().any(|i| !i.dir && paths::matches(OsStr::new(&i.name), f));
+    let has =
+        |items: &[Item], f: &str| items.iter().any(|i| !i.dir && paths::matches(OsStr::new(&i.name), f));
     let mut lost = None;
     let inside = |f: &str| match c.list(path) {
         Ok(l) => has(&l.items, f),
@@ -536,8 +549,7 @@ impl Inner {
         if !s.failed.is_empty() {
             plan.files = std::mem::take(&mut s.failed);
             // Saem do relatório as falhas que serão tentadas; as da leitura continuam lá.
-            let mut again: HashSet<PathBuf> =
-                plan.files.iter().map(|f| self.source.place(&f.path)).collect();
+            let mut again: HashSet<PathBuf> = plan.files.iter().map(|f| self.source.place(&f.path)).collect();
             again.insert(self.options.dest.clone());
             again.extend(plan.dirs.iter().filter(|d| !d.made).map(|d| d.dst.clone()));
             plan.issues = s.issues.iter().filter(|i| !again.contains(&i.path)).cloned().collect();
@@ -946,9 +958,7 @@ impl Inner {
         let f = Failure::io(what)(e);
         match f.reaction() {
             Reaction::Full => self.hold("O destino está cheio. Libere espaço para continuar."),
-            Reaction::Gone => {
-                self.hold("O disco de destino parou de responder. Reconecte para continuar.")
-            }
+            Reaction::Gone => self.hold("O disco de destino parou de responder. Reconecte para continuar."),
             Reaction::Retry => Err(Stop::Again(f.message())),
             Reaction::GiveUp => Err(Stop::Failed(f.message())),
         }

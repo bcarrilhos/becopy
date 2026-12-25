@@ -240,8 +240,9 @@ mod tests {
     fn meet(secret: Option<Secret>, password: Option<&str>) -> (Result<Channel, NetError>, Option<Channel>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let to = l.local_addr().unwrap();
-        let server =
-            std::thread::spawn(move || accept(l.accept().unwrap().0, secret.as_ref(), || true).ok().flatten());
+        let server = std::thread::spawn(move || {
+            accept(l.accept().unwrap().0, secret.as_ref(), || true).ok().flatten()
+        });
         let credentials = Credentials::new(password.map(Into::into));
         let client = connect(TcpStream::connect(to).unwrap(), &credentials);
         (client, server.join().unwrap())

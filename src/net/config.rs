@@ -158,10 +158,8 @@ mod tests {
 
     #[test]
     fn share_names_do_not_repeat() {
-        let c = Config {
-            folders: vec!["/a/Fotos".into(), "/b/fotos".into(), "/".into()],
-            ..Default::default()
-        };
+        let c =
+            Config { folders: vec!["/a/Fotos".into(), "/b/fotos".into(), "/".into()], ..Default::default() };
         let names: Vec<String> = c.shares().into_iter().map(|s| s.0).collect();
         assert_eq!(names, ["Fotos", "fotos (2)", "raiz"]);
     }

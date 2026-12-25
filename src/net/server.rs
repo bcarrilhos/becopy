@@ -147,11 +147,8 @@ impl Service {
     /// Usa outra porta para os arquivos. Zero = uma livre, para testes.
     pub fn on_port(port: u16) -> Service {
         let state = State { config: Config::default(), peers: HashMap::new() };
-        let shared = Shared {
-            state: Mutex::new(state),
-            generation: AtomicU64::new(0),
-            sent: AtomicU64::new(0),
-        };
+        let shared =
+            Shared { state: Mutex::new(state), generation: AtomicU64::new(0), sent: AtomicU64::new(0) };
         Service { shared: Arc::new(shared), port, beacon: None, files: None }
     }
     /// Passa a valer esta configuração. Em caso de erro, o que não pôde ser aberto fica desligado.
@@ -437,8 +434,7 @@ fn read(
             return Err(ErrorKind::ConnectionAborted.into());
         }
     }
-    let same =
-        file.metadata().is_ok_and(|m| m.len() == size && m.modified().ok() == before.modified().ok());
+    let same = file.metadata().is_ok_and(|m| m.len() == size && m.modified().ok() == before.modified().ok());
     if !same {
         return Ok(Some(Refusal::Changed));
     }

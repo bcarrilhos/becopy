@@ -101,15 +101,15 @@ macro_rules! each {
 impl Copier {
     fn retry_plan(&self) -> Option<Ready> {
         match self {
-            Copier::Local(j) => j.retry_plan().map(Ready::Local),
-            Copier::Remote(d) => d.retry_plan().map(Ready::Remote),
+            Copier::Local(j) => j.retry_plan().map(|p| Ready::Local(Box::new(p))),
+            Copier::Remote(d) => d.retry_plan().map(|p| Ready::Remote(Box::new(p))),
         }
     }
 }
 /// Um plano pronto para executar.
 enum Ready {
-    Local(Plan),
-    Remote(download::Plan),
+    Local(Box<Plan>),
+    Remote(Box<download::Plan>),
 }
 
 enum Answer {
@@ -347,7 +347,7 @@ impl Shared {
             plan.set_policy(p);
         }
         if self.ask_space(plan.missing_space(), files, size) {
-            self.execute(Ready::Local(plan));
+            self.execute(Ready::Local(Box::new(plan)));
         }
     }
     /// As mesmas etapas de [`Shared::copy`], com as origens em outro computador.
@@ -372,7 +372,7 @@ impl Shared {
             plan.options.policy = p;
         }
         if self.ask_space(plan.missing_space(), files, size) {
-            self.execute(Ready::Remote(plan));
+            self.execute(Ready::Remote(Box::new(plan)));
         }
     }
     fn scan_remote(&self, from: &Source, options: Options) -> Option<download::Plan> {
@@ -457,8 +457,8 @@ impl Shared {
                 return;
             }
             let job = match plan {
-                Ready::Local(p) => Copier::Local(Job::start(p)),
-                Ready::Remote(p) => Copier::Remote(Download::start(p)),
+                Ready::Local(p) => Copier::Local(Job::start(*p)),
+                Ready::Remote(p) => Copier::Remote(Download::start(*p)),
             };
             each!(&job, j => j.set_profile(s.profile));
             s.job = Some(Arc::new(job));
