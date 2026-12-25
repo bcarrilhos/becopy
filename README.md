@@ -74,9 +74,7 @@ A estrela ao lado do destino guarda e mostra as pastas favoritas. Elas também a
 
 ### Limpar pacotes pela janela
 
-Escolha uma pasta, e a página lista os pacotes encontrados com o tamanho de cada um. Nada é excluído antes de você confirmar.
-
-![Limpar pacotes](docs/images/window-clean.png)
+Em Limpar pacotes, escolha uma pasta. Ele mostra os pacotes encontrados e o tamanho de cada um, e só exclui depois que você confirmar.
 
 ### Bandeja
 
