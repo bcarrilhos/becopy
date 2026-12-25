@@ -24,6 +24,8 @@ pub enum Look {
     Nav,
     Pause,
     Cancel,
+    /// Estrela dos favoritos. Cheia quando ligada.
+    Star,
     /// Resposta a uma pergunta, com seta e explicação.
     Command,
 }
@@ -221,6 +223,24 @@ fn draw_button(c: &Canvas, b: &Button, d: &DRAWITEMSTRUCT) {
             } else {
                 c.line(x - s(3), y - k, x - s(3), y + k, ink, s(2));
                 c.line(x + s(3), y - k, x + s(3), y + k, ink, s(2));
+            }
+        }
+        Look::Star => {
+            if hot || down {
+                c.round(r, s(5), if down { SELECTED } else { HOVER }, None);
+            }
+            // Dez pontas alternadas entre o raio de fora e o de dentro, a partir de cima.
+            let (x, y, size) = (w as f32 / 2.0, h as f32 / 2.0, s(9) as f32);
+            let tip = |i: i32| {
+                let angle = (i as f32 * 36.0 - 90.0).to_radians();
+                let radius = if i % 2 == 0 { size } else { size * 0.42 };
+                (x + radius * angle.cos(), y + radius * angle.sin())
+            };
+            if on {
+                c.polygon(&(0..10).map(tip).collect::<Vec<_>>(), AMBER, 255);
+            } else {
+                let edge: Vec<POINT> = (0..=10).map(tip).map(|p| at(p.0 as i32, p.1 as i32)).collect();
+                c.lines(&edge, if hot { INK } else { MUTED }, 1);
             }
         }
         Look::Command => {

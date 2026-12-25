@@ -1,7 +1,8 @@
 //! Opções da linha de comando e formatação dos textos.
 
+use becopy::checksum::Algorithm;
 pub use becopy::text::{bytes, disk, plural};
-use becopy::{Dedup, Options, Policy, Profile, Snapshot, Speed};
+use becopy::{Dedup, Options, Policy, Profile, Snapshot, Speed, erase};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -12,6 +13,9 @@ Uso:
   becopy ORIGEM [ORIGEM...] DESTINO [opções]
   becopy clean PASTA [PASTA...] [--builds] [--confirm]
   becopy disks [PASTA...] [--test] [--forget] [--auto-test=on|off]
+  becopy checksum ITEM [ITEM...] [--algorithm=NOME] [--output=ARQUIVO]
+  becopy check ARQUIVO [ARQUIVO...]
+  becopy erase ITEM [ITEM...] [--passes=N] [--confirm]
 
 DESTINO é a pasta que recebe os itens. Ela é criada se não existir.
 
@@ -31,6 +35,18 @@ Opções:
   --exclude=PADRÃO      nome ou curinga; pode repetir (ex.: --exclude=*.iso)
   --purge-packages      ao mover, apaga da origem os pacotes deixados de fora
                         (definitivo, sem Lixeira)
+  --also=PASTA          outro destino para os mesmos itens, ao mesmo tempo; pode
+                        repetir. Com --move, só move depois de copiar para todos
+  --folders-only        cria só a estrutura de pastas, sem os arquivos
+  --permissions         copia as permissões (ACL e, como administrador, o dono)
+  --locked-files        no Windows, copia também arquivos em uso por outro
+                        programa; pede permissão de administrador se precisar
+  --checksum[=NOME]     grava no destino os hashes do que foi copiado: md5, sha1,
+                        sha256 (padrão) ou sha512
+  --after=COMANDO       roda um comando no fim; o resultado vai nas variáveis
+                        BECOPY_STATUS (ok ou failed), BECOPY_DEST, BECOPY_SOURCE,
+                        BECOPY_COPIED, BECOPY_SKIPPED, BECOPY_FAILED e BECOPY_BYTES
+  --no-wait             encerra se um disco ou a rede cair, em vez de esperar voltar
   --profile=PERFIL      light, auto (padrão) ou max
   --threads=N           fixa o número de threads
   --ignore-space        começa mesmo que pareça faltar espaço no destino
@@ -47,6 +63,15 @@ uma PASTA, mostra só o disco dela.
   --forget              esquece as medidas guardadas
   --auto-test=on|off    testar discos novos em segundo plano ao copiar (padrão: on)
 
+becopy checksum grava os hashes ao lado do primeiro ITEM, no formato do sha256sum.
+--algorithm aceita md5, sha1, sha256 (padrão) e sha512. becopy check confere os
+arquivos listados, gerados aqui ou por outro programa.
+
+becopy erase grava dados aleatórios por cima dos arquivos e exclui, sem Lixeira.
+Só faz isso com --confirm; sem ele, mostra o que seria excluído. --passes=N repete
+a gravação (1 a 7, padrão 1). Em SSD e pendrive, o próprio disco pode guardar
+cópias antigas que nenhum programa alcança.
+
 Código de saída: 0 deu tudo certo, 1 houve falhas, 2 uso incorreto
 ";
 
@@ -57,11 +82,28 @@ pub enum Command {
     Copy(Copy),
     Clean(Clean),
     Disks(Disks),
+    Checksum(Checksum),
+    Check(Vec<PathBuf>),
+    Erase(Erase),
+}
+#[derive(Debug, Default)]
+pub struct Checksum {
+    pub roots: Vec<PathBuf>,
+    pub algorithm: Algorithm,
+    pub output: Option<PathBuf>,
+}
+#[derive(Debug, Default)]
+pub struct Erase {
+    pub roots: Vec<PathBuf>,
+    pub passes: u32,
+    pub confirmed: bool,
 }
 #[derive(Debug, Default)]
 pub struct Copy {
     pub options: Options,
     pub ignore_space: bool,
+    /// Encerra se um disco sumir, em vez de esperar.
+    pub no_wait: bool,
     pub details: bool,
 }
 #[derive(Debug, Default)]
@@ -80,8 +122,29 @@ pub struct Disks {
     pub auto_test: Option<bool>,
 }
 
+/// Valor de uma opção que é um caminho, sem perder caracteres fora do UTF-8.
+fn path_value(arg: &OsString, name: &str) -> Option<PathBuf> {
+    let bytes = arg.as_encoded_bytes().get(name.len() + 1..).filter(|b| !b.is_empty())?;
+    // SAFETY: o corte vem logo depois de um `=`, que é ASCII.
+    Some(unsafe { OsString::from_encoded_bytes_unchecked(bytes.into()) }.into())
+}
+
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.peekable();
+    if args.next_if(|a| a == "checksum").is_some() {
+        return parse_checksum(args);
+    }
+    if args.next_if(|a| a == "check").is_some() {
+        let (paths, help) = parse_simple(args, |_, _, _| false)?;
+        return match (help, paths.is_empty()) {
+            (true, _) => Ok(Command::Help),
+            (_, true) => Err("Diga qual arquivo de checksum conferir.".into()),
+            _ => Ok(Command::Check(paths)),
+        };
+    }
+    if args.next_if(|a| a == "erase").is_some() {
+        return parse_erase(args);
+    }
     let cleaning = args.next_if(|a| a == "clean").is_some();
     let about_disks = !cleaning && args.next_if(|a| a == "disks").is_some();
     let mut disks = Disks::default();
@@ -120,6 +183,14 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
             ("--purge-packages", None) => o.purge = true,
             ("--ignore-space", None) => copy.ignore_space = true,
             ("--details", None) => copy.details = true,
+            ("--no-wait", None) => copy.no_wait = true,
+            ("--also", Some(_)) => o.also.push(path_value(&arg, name).ok_or_else(invalid)?),
+            ("--folders-only", None) => o.folders_only = true,
+            ("--permissions", None) => o.permissions = true,
+            ("--locked-files", None) => o.locked_files = true,
+            ("--checksum", None) => o.checksum = Some(Algorithm::default()),
+            ("--checksum", Some(v)) => o.checksum = Some(Algorithm::parse(v).ok_or_else(invalid)?),
+            ("--after", Some(v)) if !v.trim().is_empty() => o.after = Some(v.into()),
             ("--exclude", Some(v)) if !v.is_empty() => o.exclude.push(v.into()),
             ("--threads", Some(v)) => {
                 o.threads = Some(v.parse().ok().filter(|n| *n > 0).ok_or_else(invalid)?)
@@ -168,6 +239,9 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     if o.purge && !(o.move_files && (o.skip_packages || o.skip_builds)) {
         return Err("--purge-packages só vale com --move e --skip-packages ou --skip-builds.".into());
     }
+    if o.folders_only && o.move_files {
+        return Err("--folders-only não vale com --move: a origem ficaria sem os arquivos.".into());
+    }
     match paths.pop() {
         None => return Ok(Command::Help),
         Some(_) if paths.is_empty() => return Err("Faltou o destino.".into()),
@@ -175,6 +249,68 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     o.sources = paths;
     Ok(Command::Copy(copy))
+}
+
+/// Lê caminhos e opções. `option` recebe o argumento, o nome e o valor, e diz se entendeu. O segundo
+/// valor devolvido é `true` se a pessoa pediu ajuda.
+fn parse_simple(
+    args: impl Iterator<Item = OsString>,
+    mut option: impl FnMut(&OsString, &str, Option<&str>) -> bool,
+) -> Result<(Vec<PathBuf>, bool), String> {
+    let (mut paths, mut only_paths) = (Vec::new(), false);
+    for arg in args {
+        let text = arg.to_string_lossy().into_owned();
+        if only_paths || !text.starts_with('-') || text == "-" {
+            if arg.is_empty() {
+                return Err("Um dos caminhos está vazio.".into());
+            }
+            paths.push(arg.into());
+            continue;
+        }
+        let (name, value) = text.split_once('=').map_or((text.as_str(), None), |(n, v)| (n, Some(v)));
+        match (name, value) {
+            ("--", None) => only_paths = true,
+            ("--help" | "-h", None) => return Ok((paths, true)),
+            _ if option(&arg, name, value) => {}
+            _ => return Err(format!("Opção inválida: {text}")),
+        }
+    }
+    Ok((paths, false))
+}
+fn parse_checksum(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut c = Checksum::default();
+    let (roots, help) = parse_simple(args, |arg, name, value| match (name, value) {
+        ("--algorithm", Some(v)) => Algorithm::parse(v).map(|a| c.algorithm = a).is_some(),
+        ("--output", Some(_)) => {
+            c.output = path_value(arg, name);
+            c.output.is_some()
+        }
+        _ => false,
+    })?;
+    if !help && roots.is_empty() {
+        return Err("Diga de quais arquivos ou pastas gerar os checksums.".into());
+    }
+    c.roots = roots;
+    Ok(if help { Command::Help } else { Command::Checksum(c) })
+}
+fn parse_erase(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut e = Erase { passes: 1, ..Default::default() };
+    let (roots, help) = parse_simple(args, |_, name, value| match (name, value) {
+        ("--confirm", None) => {
+            e.confirmed = true;
+            true
+        }
+        ("--passes", Some(v)) => {
+            let n = v.parse().ok().filter(|n| (1..=erase::PASSES_MAX).contains(n));
+            n.map(|n| e.passes = n).is_some()
+        }
+        _ => false,
+    })?;
+    if !help && roots.is_empty() {
+        return Err("Diga quais arquivos ou pastas excluir.".into());
+    }
+    e.roots = roots;
+    Ok(if help { Command::Help } else { Command::Erase(e) })
 }
 
 // ---------------------------------------------------------------- textos
@@ -269,9 +405,37 @@ mod tests {
             &["disks", "--skip-builds"],
             &["disks", "--auto-test=x"],
             &["a", "b", "--test"],
+            &["a", "b", "--move", "--folders-only"],
+            &["a", "b", "--checksum=crc"],
+            &["a", "b", "--also="],
+            &["a", "b", "--after="],
+            &["checksum"],
+            &["checksum", "a", "--output="],
+            &["check"],
+            &["check", "a", "--confirm"],
+            &["erase"],
+            &["erase", "a", "--passes=0"],
+            &["erase", "a", "--passes=8"],
+            &["erase", "a", "--move"],
         ] {
             assert!(run(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn engine_options() {
+        let args = ["a", "b", "--also=c=d", "--also=e", "--checksum", "--after=echo 'x=1'", "--permissions"];
+        let Ok(Command::Copy(c)) = run(&args) else { panic!() };
+        let o = c.options;
+        assert_eq!(o.also, [PathBuf::from("c=d"), "e".into()]);
+        assert_eq!((o.checksum, o.after.as_deref()), (Some(Algorithm::Sha256), Some("echo 'x=1'")));
+        assert!(o.permissions && !o.locked_files && !c.no_wait);
+        let Ok(Command::Erase(e)) = run(&["erase", "a", "--passes=3"]) else { panic!() };
+        assert!(e.passes == 3 && !e.confirmed && e.roots == [PathBuf::from("a")]);
+        let Ok(Command::Checksum(c)) = run(&["checksum", "a", "--algorithm=md5", "--output=x"]) else {
+            panic!()
+        };
+        assert_eq!((c.algorithm, c.output), (Algorithm::Md5, Some("x".into())));
     }
 
     #[test]

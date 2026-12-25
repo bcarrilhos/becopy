@@ -4,7 +4,7 @@ use crate::win::{self, HWND, POINT};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use windows::Win32::Foundation::HWND as ComHwnd;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -18,7 +18,8 @@ use windows::Win32::UI::Shell::{
 use windows::core::{Result, w};
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
+use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP, ShellExecuteW};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// Prepara o COM na thread da interface.
 pub fn start() {
@@ -56,6 +57,26 @@ pub fn browse(owner: HWND, folders: bool, several: bool) -> Vec<PathBuf> {
     };
     win::in_modal(run).unwrap_or_default()
 }
+/// Escolhe um arquivo de checksum.
+pub fn browse_checksum(owner: HWND) -> Option<PathBuf> {
+    let run = || -> Result<PathBuf> {
+        // SAFETY: como em `browse`; o filtro vive durante a chamada.
+        unsafe {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+            d.SetFileTypes(&[
+                COMDLG_FILTERSPEC {
+                    pszName: w!("Arquivos de checksum"),
+                    pszSpec: w!("*.md5;*.sha1;*.sha256;*.sha512;*sums.txt"),
+                },
+                COMDLG_FILTERSPEC { pszName: w!("Todos os arquivos"), pszSpec: w!("*.*") },
+            ])?;
+            d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM)?;
+            d.Show(Some(ComHwnd(owner)))?;
+            path_of(&d.GetResult()?)
+        }
+    };
+    win::in_modal(run).ok()
+}
 /// Pergunta onde salvar o relatório.
 pub fn save_report(owner: HWND) -> Option<PathBuf> {
     let run = || -> Result<PathBuf> {
@@ -70,6 +91,19 @@ pub fn save_report(owner: HWND) -> Option<PathBuf> {
         }
     };
     win::in_modal(run).ok()
+}
+
+/// Abre uma pasta no Explorer. `false` se ela não existe mais.
+pub fn open_folder(owner: HWND, folder: &Path) -> bool {
+    // Só pastas: abrir um arquivo o executaria.
+    if !folder.is_dir() {
+        return false;
+    }
+    // SAFETY: textos terminados em zero. O retorno acima de 32 significa que deu certo.
+    unsafe {
+        let (verb, path) = (win::wide("open"), win::wide(folder));
+        ShellExecuteW(owner, verb.as_ptr(), path.as_ptr(), null(), null(), SW_SHOWNORMAL) as usize > 32
+    }
 }
 
 // ---------------------------------------------------------------- arquivos vindos de fora

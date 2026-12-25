@@ -6,17 +6,21 @@ use crate::main_window::{DiskNews, MainWindow, PAGE_COPY};
 use crate::theme;
 use crate::tray::{self, TRAY_MESSAGE};
 use crate::win::{self, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use becopy::Options;
+use becopy::explorer;
+use becopy::history::{History, Record};
 use becopy::operation::Request;
+use becopy::queue::Queue;
 use becopy::settings::{Packages, Settings, Startup};
 use becopy::text::number;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::OsString;
 use std::mem::size_of;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -56,6 +60,10 @@ pub struct App {
     last: Cell<HWND>,
     last_summary: RefCell<String>,
     settings: RefCell<Settings>,
+    queue: Arc<Queue>,
+    history: RefCell<History>,
+    /// `None` se o arquivo existe e não pôde ser lido: gravar por cima apagaria o que há nele.
+    history_path: Option<PathBuf>,
     taskbar: Taskbar,
     /// Mensagem que o Explorer manda ao reiniciar.
     taskbar_created: u32,
@@ -88,6 +96,23 @@ impl App {
         }
         *self.settings.borrow_mut() = s;
     }
+    pub fn history(&self) -> std::cell::Ref<'_, History> {
+        self.history.borrow()
+    }
+    /// Muda o histórico e grava. Se não der para gravar, vale até o programa sair.
+    pub fn change_history(&self, f: impl FnOnce(&mut History)) {
+        f(&mut self.history.borrow_mut());
+        if let Some(p) = &self.history_path {
+            let _ = self.history.borrow().save(p);
+        }
+        self.main.history_changed();
+    }
+    /// Guarda uma operação que terminou, se a pessoa quer histórico.
+    pub fn remember(&self, r: Record) {
+        if self.settings.borrow().history {
+            self.change_history(|h| h.add(r));
+        }
+    }
     /// Janelas das operações, inclusive as escondidas.
     pub fn windows(&self) -> Vec<Rc<CopyWindow>> {
         self.windows.borrow().clone()
@@ -116,19 +141,61 @@ impl App {
 
     fn begin(&self, request: Request, cut: bool) {
         self.sweep();
-        let w = Rc::new(CopyWindow::start(request, cut));
+        let w = Rc::new(CopyWindow::start(&self.queue, request, self.settings().queue, cut));
         self.windows.borrow_mut().push(w);
         start_timer();
         self.main.refresh();
     }
-    pub fn copy(&self, sources: Vec<PathBuf>, dest: PathBuf, move_files: bool, cut: bool) {
+    /// Com `review`, mostra antes a lista de arquivos, para a pessoa editar. `adjust` muda opções que
+    /// valem só para esta cópia.
+    pub fn copy(
+        &self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        move_files: bool,
+        review: bool,
+        adjust: impl FnOnce(&mut Options),
+    ) {
         let settings = self.settings();
-        let options = settings.options(sources, dest, move_files);
-        self.begin(Request::Copy { options, ask_packages: settings.packages == Packages::Ask }, cut);
+        let mut options = settings.options(sources, dest, move_files);
+        adjust(&mut options);
+        let ask_packages = settings.packages == Packages::Ask;
+        self.begin(Request::Copy { options, ask_packages, review }, false);
+    }
+    /// Cópia que veio do Explorer ou da área de transferência.
+    pub fn paste(&self, sources: Vec<PathBuf>, dest: PathBuf, move_files: bool) {
+        let settings = self.settings();
+        let options = settings.explorer_options(sources, dest, move_files);
+        self.begin(
+            Request::Copy { options, ask_packages: settings.packages == Packages::Ask, review: false },
+            move_files,
+        );
+    }
+    /// Muda as opções do Explorer e registra ou retira a extensão.
+    pub fn set_explorer(&self, f: impl FnOnce(&mut Settings)) {
+        let old = self.settings();
+        self.change(f);
+        if let Err(e) = self.register() {
+            self.change(|c| (c.explorer, c.explorer_menu) = (old.explorer, old.explorer_menu));
+            let text = format!("Não foi possível ligar o BeCopy ao Explorer.\n{e}");
+            win::message_box(self.main.hwnd.get(), &text, MB_ICONWARNING);
+        }
+    }
+    fn register(&self) -> std::io::Result<()> {
+        let c = self.settings();
+        if c.explorer || c.explorer_menu {
+            return explorer::register();
+        }
+        explorer::unregister();
+        Ok(())
     }
     /// Limpeza de pacotes. Sempre pergunta antes de excluir.
     pub fn clean(&self, roots: Vec<PathBuf>) {
         self.begin(MainWindow::clean_request(roots), false);
+    }
+    /// Checksums e exclusão segura.
+    pub fn start_tool(&self, request: Request) {
+        self.begin(request, false);
     }
     pub fn show_all(&self) {
         self.windows().iter().filter(|w| w.active()).for_each(|w| w.show(true));
@@ -178,7 +245,9 @@ impl App {
                 self.main.open(page, SW_SHOWNORMAL);
                 self.main.add_sources(files);
             }
-            Launch::Copy { sources, dest, move_files } => self.copy(sources, dest, move_files, false),
+            Launch::Copy { sources, dest, move_files } => self.copy(sources, dest, move_files, false, |_| {}),
+            Launch::Paste { sources, dest, move_files } => self.paste(sources, dest, move_files),
+            Launch::Pick { sources, move_files } => self.main.pick_dest(sources, move_files),
             Launch::Clean(roots) => self.clean(roots),
         }
     }
@@ -193,7 +262,7 @@ pub fn confirm_cancel(owner: HWND, all: bool) -> bool {
     } else {
         "Cancelar a operação em andamento?"
     };
-    let text = format!("{what}\n\nO que já foi copiado fica no destino.");
+    let text = format!("{what}\n\nO que já foi concluído não é desfeito.");
     win::message_box(owner, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
 }
 pub fn start_timer() {
@@ -346,6 +415,7 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
 /// --copy DESTINO ORIGEM...   copia
 /// --move DESTINO ORIGEM...   move
 /// --clean PASTA...           limpa pacotes
+/// --request ARQUIVO          pedido gravado pela extensão do Explorer
 /// --startup                  usado ao iniciar com o Windows
 /// --quit                     encerra a instância aberta, se ela não estiver copiando
 /// ```
@@ -353,7 +423,22 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
 enum Launch {
     Startup,
     Open(Vec<PathBuf>),
-    Copy { sources: Vec<PathBuf>, dest: PathBuf, move_files: bool },
+    Copy {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        move_files: bool,
+    },
+    /// Ctrl+V ou arrastar no Explorer.
+    Paste {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        move_files: bool,
+    },
+    /// "Copiar com BeCopy…" no Explorer. Falta escolher o destino.
+    Pick {
+        sources: Vec<PathBuf>,
+        move_files: bool,
+    },
     Clean(Vec<PathBuf>),
 }
 impl Launch {
@@ -374,34 +459,40 @@ impl Launch {
             _ => Launch::Open(paths(usize::from(option.starts_with("--")))),
         }
     }
-    /// Letra do pedido e os caminhos, separados por zero. Um caminho nunca contém zero.
     fn encode(&self) -> Vec<u16> {
+        let with = |dest, sources| std::iter::once(dest).chain(sources).collect();
         let (letter, paths): (u8, Vec<&PathBuf>) = match self {
             Launch::Startup => (b'S', Vec::new()),
             Launch::Open(p) => (b'O', p.iter().collect()),
             Launch::Copy { sources, dest, move_files } => {
-                (if *move_files { b'M' } else { b'C' }, std::iter::once(dest).chain(sources).collect())
+                (if *move_files { b'M' } else { b'C' }, with(dest, sources))
+            }
+            Launch::Paste { sources, dest, move_files } => {
+                (if *move_files { b'F' } else { b'E' }, with(dest, sources))
+            }
+            Launch::Pick { sources, move_files } => {
+                (if *move_files { b'K' } else { b'J' }, sources.iter().collect())
             }
             Launch::Clean(p) => (b'L', p.iter().collect()),
         };
-        let mut all = vec![u16::from(letter)];
-        for p in paths {
-            all.push(0);
-            all.extend(p.as_os_str().encode_wide());
-        }
-        all
+        explorer::encode(letter, paths.into_iter().map(PathBuf::as_path))
     }
     fn decode(text: &[u16]) -> Option<Launch> {
-        let mut parts = text.split(|c| *c == 0);
-        let letter = parts.next()?;
-        let mut paths: Vec<PathBuf> = parts.map(|p| OsString::from_wide(p).into()).collect();
-        match *letter.first()? as u8 {
+        let (letter, mut paths) = explorer::decode(text)?;
+        match letter {
             b'S' => Some(Launch::Startup),
             b'O' => Some(Launch::Open(paths)),
             b'L' if !paths.is_empty() => Some(Launch::Clean(paths)),
             c @ (b'C' | b'M') if paths.len() > 1 => {
                 let dest = paths.remove(0);
                 Some(Launch::Copy { sources: paths, dest, move_files: c == b'M' })
+            }
+            c @ (b'E' | b'F') if paths.len() > 1 => {
+                let dest = paths.remove(0);
+                Some(Launch::Paste { sources: paths, dest, move_files: c == b'F' })
+            }
+            c @ (b'J' | b'K') if !paths.is_empty() => {
+                Some(Launch::Pick { sources: paths, move_files: c == b'K' })
             }
             _ => None,
         }
@@ -502,11 +593,21 @@ fn register(class: &str, proc: WNDPROC) {
 }
 
 pub fn main() -> ExitCode {
+    if becopy::platform::run_helper() {
+        return ExitCode::SUCCESS;
+    }
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "--quit") {
         return quit_other();
     }
-    let launch = Launch::parse(args);
+    let launch = match &args[..] {
+        [option, file] if option == "--request" => {
+            let text = explorer::take_request(Path::new(file)).ok();
+            let Some(l) = text.and_then(|t| Launch::decode(&t)) else { return ExitCode::FAILURE };
+            l
+        }
+        _ => Launch::parse(args),
+    };
     if hand_over(&launch) {
         return ExitCode::SUCCESS;
     }
@@ -516,6 +617,9 @@ pub fn main() -> ExitCode {
     register(HUB_CLASS, Some(hub_proc));
     register(MAIN_CLASS, Some(main_proc));
     register(COPY_CLASS, Some(copy_proc));
+    let history_path = History::default_path();
+    let history = history_path.as_deref().map(History::load);
+    let history_path = history_path.filter(|_| matches!(history, Some(Ok(_))));
     // Vive até o programa sair: as mensagens do Windows podem chegar a qualquer momento.
     let app = Box::leak(Box::new(App {
         hub: Cell::new(null_mut()),
@@ -524,6 +628,9 @@ pub fn main() -> ExitCode {
         last: Cell::new(null_mut()),
         last_summary: RefCell::default(),
         settings: RefCell::new(Settings::default_path().map(|p| Settings::load(&p)).unwrap_or_default()),
+        queue: Arc::default(),
+        history: RefCell::new(history.and_then(Result::ok).unwrap_or_default()),
+        history_path,
         taskbar: Taskbar::new(),
         // SAFETY: texto terminado em zero.
         taskbar_created: unsafe { RegisterWindowMessageW(win::wide("TaskbarCreated").as_ptr()) },
@@ -552,6 +659,8 @@ pub fn main() -> ExitCode {
         win::message_box(null_mut(), "Não foi possível abrir o BeCopy. Nada foi copiado.", MB_ICONERROR);
         return ExitCode::FAILURE;
     }
+    // O programa pode ter mudado de pasta ou de versão. Se não der, a extensão antiga continua.
+    let _ = app.register();
     tray::add(hub);
     if launch == Launch::Startup {
         match app.settings().startup {
@@ -597,6 +706,13 @@ mod tests {
         ] {
             let l = parse(args);
             assert_eq!(Launch::decode(&l.encode()), Some(l));
+        }
+        let sources = vec![PathBuf::from(r"C:\a b"), r"C:\c".into()];
+        for move_files in [false, true] {
+            let paste = Launch::Paste { sources: sources.clone(), dest: r"D:\".into(), move_files };
+            assert_eq!(Launch::decode(&paste.encode()), Some(paste));
+            let pick = Launch::Pick { sources: sources.clone(), move_files };
+            assert_eq!(Launch::decode(&pick.encode()), Some(pick));
         }
         assert_eq!(parse(&["--copy", "x"]), Launch::Open(vec![std::path::absolute("x").unwrap()]));
         assert_eq!(Launch::decode(&[]), None);

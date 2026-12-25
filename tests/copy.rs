@@ -1,7 +1,8 @@
 //! Testes do motor de ponta a ponta, em arquivos de verdade. Rodam em todos os sistemas.
 
 use becopy::disks::Catalog;
-use becopy::{Dedup, Job, Options, Plan, Policy, Snapshot, packages};
+use becopy::operation::{Operation, Request, Stage};
+use becopy::{Dedup, FileState, Job, Options, Plan, Policy, Snapshot, packages};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -597,4 +598,93 @@ fn unknown_disks_are_learned() {
 
     let again = Plan::scan(options("b"), &AtomicBool::new(false)).unwrap();
     assert!(again.tested.is_empty(), "o disco já era conhecido");
+}
+
+#[test]
+fn skipped_files_leave_nothing_behind() {
+    let t = Temp::new();
+    fs::create_dir_all(t.path("src")).unwrap();
+    fs::File::create(t.path("src/big.bin")).unwrap().set_len(400 * MB as u64).unwrap();
+    for i in 0..40 {
+        t.write(&format!("src/{i:02}.txt"), noise(1000, i));
+    }
+    let options = Options { threads: Some(2), verify: true, ..t.options(&["src"], "out") };
+    let job = Job::start(Plan::scan(options, &AtomicBool::new(false)).unwrap());
+    let files = job.files();
+    let big = (0..files.len()).find(|i| files.name(*i) == Path::new("src/big.bin")).unwrap();
+    while files.state(big) == FileState::Waiting {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let last = files.len() - 1;
+    // Posições repetidas ou que não existem não atrapalham.
+    job.skip_files(&[big, last, last, 9999]);
+    job.wait();
+    let s = job.snapshot();
+    assert!(!s.cancelled && s.files_failed == 0, "{s:?}");
+    assert_eq!(s.files_done + s.files_skipped, files.len() as u64);
+    assert_eq!((s.work_done, s.bytes_done), (s.work_total, s.bytes_total));
+    for i in 0..files.len() {
+        let copied = t.path("out").join(files.name(i)).exists();
+        assert_eq!(copied, files.state(i) == FileState::Done, "{:?} {:?}", files.name(i), files.state(i));
+    }
+    assert_eq!(files.state(big), FileState::Skipped);
+    let names = tree(&t.path("out"));
+    assert_eq!(names.len() as u64, s.files_done + 1, "sobrou um temporário: {:?}", names.keys());
+}
+
+#[test]
+fn skipping_while_moving_keeps_source_and_packages() {
+    let t = Temp::new();
+    let a = t.write("src/a.txt", "a");
+    let b = t.write("src/b.txt", "b");
+    let package = t.write("src/node_modules/x.js", "x");
+    let o = Options { move_files: true, skip_packages: true, purge: true, ..t.options(&["src"], "out") };
+    let request = Request::Copy { options: o, ask_packages: false, review: true };
+    let o = Operation::start(request);
+    while o.status().stage != Stage::Review {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let files = o.files().unwrap();
+    let at = |p: &Path| (0..files.len()).find(|i| files.path(*i) == p).unwrap();
+    assert!(!t.path("out").exists());
+    o.set_removed(&[at(&a), at(&b)], true);
+    o.set_removed(&[at(&b)], false);
+    assert_eq!(files.wanted(), (1, 1));
+    o.answer_review();
+    while !o.finished() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(a.exists() && !b.exists() && package.exists());
+    assert!(t.path("out/src/b.txt").exists() && !t.path("out/src/a.txt").exists());
+    assert_eq!(o.status().copy.packages_kept, 1);
+}
+
+#[test]
+fn removed_files_take_their_folders_along() {
+    let t = Temp::new();
+    t.write("src/keep/a.txt", "a");
+    t.write("src/gone/deep/b.txt", "b");
+    fs::create_dir_all(t.path("src/gone/empty")).unwrap();
+    fs::create_dir_all(t.path("src/empty")).unwrap();
+    // Outra origem, vazia, na mesma pasta: não pode sumir por causa da primeira.
+    fs::create_dir_all(t.path("other")).unwrap();
+    for all in [false, true] {
+        let options = t.options(&["src", "other"], if all { "none" } else { "out" });
+        let o = Operation::start(Request::Copy { options, ask_packages: false, review: true });
+        while o.status().stage != Stage::Review {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let files = o.files().unwrap();
+        let out = (0..files.len()).filter(|i| all || files.name(*i).ends_with("b.txt"));
+        o.set_removed(&out.collect::<Vec<_>>(), true);
+        o.answer_review();
+        while !o.finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(o.issues(0).is_empty(), "{:?}", o.issues(0));
+    }
+    let names = |p: &str| tree(&t.path(p)).into_keys().collect::<Vec<_>>();
+    let expected = ["other", "src", "src/empty", "src/keep", "src/keep/a.txt"].map(PathBuf::from);
+    assert_eq!(names("out"), expected);
+    assert_eq!(names("none"), [PathBuf::from("other")]);
 }
