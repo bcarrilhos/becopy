@@ -584,10 +584,19 @@ fn unknown_disks_are_learned() {
     let file = t.path("state/disks.tsv");
     let options =
         |dest| Options { known_disks: Some(file.clone()), test_disks: true, ..t.options(&["src"], dest) };
-    let plan = Plan::scan(options("a"), &AtomicBool::new(false)).unwrap();
-    println!("medido: {:?}", plan.tested);
+    let scan = || Plan::scan(options("a"), &AtomicBool::new(false)).unwrap();
+    let mut plan = scan();
     // Sem identificação do disco (tmpfs, por exemplo) não há o que guardar. O Windows sempre informa.
     if cfg!(windows) || becopy::platform::disk_info(&t.0).identity.is_some() {
+        // A cópia espera até 3 segundos pela medida. Com os outros testes ocupando o disco, pode não
+        // dar tempo, e aí ela fica para a cópia seguinte.
+        for _ in 0..10 {
+            if !plan.tested.is_empty() {
+                break;
+            }
+            plan = scan();
+        }
+        println!("medido: {:?}", plan.tested);
         assert_eq!(plan.tested.len(), 1);
         assert_eq!(Catalog::load(&file).unwrap().disks.len(), 1);
     }
