@@ -585,8 +585,8 @@ fn unknown_disks_are_learned() {
         |dest| Options { known_disks: Some(file.clone()), test_disks: true, ..t.options(&["src"], dest) };
     let plan = Plan::scan(options("a"), &AtomicBool::new(false)).unwrap();
     println!("medido: {:?}", plan.tested);
-    // Sem identificação do disco (tmpfs, por exemplo) não há o que guardar.
-    if becopy::platform::disk_info(&t.0).identity.is_some() {
+    // Sem identificação do disco (tmpfs, por exemplo) não há o que guardar. O Windows sempre informa.
+    if cfg!(windows) || becopy::platform::disk_info(&t.0).identity.is_some() {
         assert_eq!(plan.tested.len(), 1);
         assert_eq!(Catalog::load(&file).unwrap().disks.len(), 1);
     }
