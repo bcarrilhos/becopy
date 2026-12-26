@@ -78,7 +78,7 @@ body:
     attributes:
       label: Versão do BeCopy
       description: Se você compilou o código, informe o commit.
-      placeholder: "Ex.: 0.2.0"
+      placeholder: "Ex.: 0.3.0"
     validations:
       required: true
   - type: dropdown
